@@ -17,16 +17,17 @@ export default function TransformOverlay({
   offscreenCanvas,
   onCommit,
   onCancel,
-  zoom
+  zoom,
+  hidePreviewCanvas = false
 }) {
   const [dragState, setDragState] = useState(null);
   const [initialBox, setInitialBox] = useState(null);
   const [lockAspect, setLockAspect] = useState(false);
   const contentCanvasRef = useRef(null);
 
-  // Render content onto the local transform preview canvas
+  // Render content onto the local transform preview canvas (only when not composited by CanvasViewport)
   useEffect(() => {
-    if (contentCanvasRef.current && offscreenCanvas) {
+    if (!hidePreviewCanvas && contentCanvasRef.current && offscreenCanvas) {
       const canvas = contentCanvasRef.current;
       canvas.width = offscreenCanvas.width;
       canvas.height = offscreenCanvas.height;
@@ -34,7 +35,7 @@ export default function TransformOverlay({
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(offscreenCanvas, 0, 0);
     }
-  }, [offscreenCanvas]);
+  }, [offscreenCanvas, hidePreviewCanvas]);
 
   // Pointer Down on Move or Handle
   const handlePointerDown = (e, type) => {
@@ -151,7 +152,7 @@ export default function TransformOverlay({
 
   return (
     <div
-      className="absolute inset-0 pointer-events-auto z-40 select-none"
+      className={`absolute inset-0 z-40 select-none ${dragState ? 'pointer-events-auto' : 'pointer-events-none'}`}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
     >
@@ -163,15 +164,17 @@ export default function TransformOverlay({
           width: `${box.width}px`,
           height: `${box.height}px`
         }}
-        className="absolute border border-[#1473e6] shadow-xl"
+        className="absolute border border-[#1473e6] shadow-xl pointer-events-auto cursor-move"
         onPointerDown={(e) => handlePointerDown(e, 'move')}
       >
-        {/* Live Scaled Content Canvas */}
-        <canvas
-          ref={contentCanvasRef}
-          className="w-full h-full block cursor-move pointer-events-none"
-          style={{ imageRendering: 'auto' }}
-        />
+        {/* Live Scaled Content Canvas (optional fallback) */}
+        {!hidePreviewCanvas && (
+          <canvas
+            ref={contentCanvasRef}
+            className="w-full h-full block cursor-move pointer-events-none"
+            style={{ imageRendering: 'auto' }}
+          />
+        )}
 
         {/* 8 Resize Handles */}
         {HANDLES.map((h) => (

@@ -76,8 +76,8 @@ export default function ImportImageModal({
       img.src = URL.createObjectURL(file);
     } else {
       const src = imageMeta.canvas || imageMeta.imgElement;
-      const imgWidth = imageMeta.width || src?.naturalWidth || src?.width || canvasWidth;
-      const imgHeight = imageMeta.height || src?.naturalHeight || src?.height || canvasHeight;
+      const imgWidth = src?.naturalWidth || src?.width || imageMeta.width || canvasWidth;
+      const imgHeight = src?.naturalHeight || src?.height || imageMeta.height || canvasHeight;
 
       const offscreen = document.createElement('canvas');
       offscreen.width = imgWidth;

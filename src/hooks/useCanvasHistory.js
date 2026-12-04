@@ -10,7 +10,8 @@ export function useCanvasHistory({
   canvasWidth,
   canvasHeight,
   layerCanvasesRef,
-  onRestoreSnapshot
+  onRestoreSnapshot,
+  onAfterRestore
 }) {
   const historyStackRef = useRef([]);
   const currentIndexRef = useRef(-1);
@@ -129,7 +130,7 @@ export function useCanvasHistory({
   /**
    * Applies a snapshot back onto the canvas elements
    */
-  const applySnapshotToCanvases = useCallback((snapshot) => {
+  const applySnapshotToCanvases = useCallback((snapshot, afterRestoreCb) => {
     if (!snapshot) return;
 
     if (onRestoreSnapshot) {
@@ -140,39 +141,47 @@ export function useCanvasHistory({
       Object.entries(snapshot.layerPixelData).forEach(([layerId, imageData]) => {
         const canvas = layerCanvasesRef.current[layerId];
         if (canvas && imageData) {
+          if (canvas.width !== imageData.width || canvas.height !== imageData.height) {
+            canvas.width = imageData.width;
+            canvas.height = imageData.height;
+          }
           const ctx = canvas.getContext('2d');
           if (ctx) {
             ctx.putImageData(imageData, 0, 0);
           }
         }
       });
+      const cb = afterRestoreCb || onAfterRestore;
+      if (cb) {
+        cb(snapshot);
+      }
     }, 20);
-  }, [layerCanvasesRef, onRestoreSnapshot]);
+  }, [layerCanvasesRef, onRestoreSnapshot, onAfterRestore]);
 
-  const undo = useCallback(() => {
+  const undo = useCallback((afterRestoreCb) => {
     if (currentIndexRef.current <= 0) return;
     currentIndexRef.current -= 1;
     const snapshot = historyStackRef.current[currentIndexRef.current];
-    applySnapshotToCanvases(snapshot);
+    applySnapshotToCanvases(snapshot, afterRestoreCb);
     updateState();
   }, [applySnapshotToCanvases, updateState]);
 
-  const redo = useCallback(() => {
+  const redo = useCallback((afterRestoreCb) => {
     if (currentIndexRef.current >= historyStackRef.current.length - 1) return;
     currentIndexRef.current += 1;
     const snapshot = historyStackRef.current[currentIndexRef.current];
-    applySnapshotToCanvases(snapshot);
+    applySnapshotToCanvases(snapshot, afterRestoreCb);
     updateState();
   }, [applySnapshotToCanvases, updateState]);
 
   /**
    * Jump directly to any previous history state (Photoshop Visual History)
    */
-  const jumpToIndex = useCallback((targetIndex) => {
+  const jumpToIndex = useCallback((targetIndex, afterRestoreCb) => {
     if (targetIndex < 0 || targetIndex >= historyStackRef.current.length) return;
     currentIndexRef.current = targetIndex;
     const snapshot = historyStackRef.current[targetIndex];
-    applySnapshotToCanvases(snapshot);
+    applySnapshotToCanvases(snapshot, afterRestoreCb);
     updateState();
   }, [applySnapshotToCanvases, updateState]);
 

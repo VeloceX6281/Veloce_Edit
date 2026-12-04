@@ -46,11 +46,17 @@ export function getCompositeOperation(blendMode) {
 /**
  * Creates an empty transparent pixel layer descriptor
  */
-export function createNewLayer(name = 'New Layer', customId = null) {
+export function createNewLayer(name = 'New Layer', customId = null, options = {}) {
   return {
     id: customId || `layer_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`,
     name,
-    type: 'pixel',
+    type: options.type || 'pixel',
+    x: options.x ?? 0,
+    y: options.y ?? 0,
+    width: options.width ?? null,
+    height: options.height ?? null,
+    rotation: options.rotation ?? 0,
+    canvas: options.canvas ?? null,
     visible: true,
     opacity: 100,
     blendMode: 'normal',
@@ -62,6 +68,51 @@ export function createNewLayer(name = 'New Layer', customId = null) {
       position: false
     }
   };
+}
+
+/**
+ * Creates an image layer with an uncropped offscreen canvas and independent display bounds
+ */
+export function createImageLayer({
+  name = 'Imported Layer',
+  canvas,
+  canvasWidth,
+  canvasHeight,
+  x,
+  y,
+  width,
+  height,
+  rotation = 0
+}) {
+  const nativeW = canvas?.width || width || canvasWidth;
+  const nativeH = canvas?.height || height || canvasHeight;
+
+  let targetWidth = width;
+  let targetHeight = height;
+
+  if (targetWidth == null || targetHeight == null) {
+    if (nativeW > canvasWidth || nativeH > canvasHeight) {
+      const scale = Math.min((canvasWidth * 0.8) / nativeW, (canvasHeight * 0.8) / nativeH);
+      targetWidth = Math.max(1, Math.round(nativeW * scale));
+      targetHeight = Math.max(1, Math.round(nativeH * scale));
+    } else {
+      targetWidth = nativeW;
+      targetHeight = nativeH;
+    }
+  }
+
+  const posX = x ?? Math.round((canvasWidth - targetWidth) / 2);
+  const posY = y ?? Math.round((canvasHeight - targetHeight) / 2);
+
+  return createNewLayer(name, null, {
+    type: 'image',
+    x: posX,
+    y: posY,
+    width: targetWidth,
+    height: targetHeight,
+    rotation,
+    canvas
+  });
 }
 
 /**
@@ -295,6 +346,29 @@ export function anchorCanvas(sourceCanvas, oldW, oldH, newW, newH, anchor = 'C',
 }
 
 /**
+ * Draws a single layer onto a 2D context using its independent position, size, rotation, opacity, and blend mode
+ */
+export function drawLayerToContext(ctx, layer, sourceCanvas, fallbackWidth, fallbackHeight) {
+  const source = sourceCanvas || layer.canvas;
+  if (!source) return;
+
+  const lx = layer.x ?? 0;
+  const ly = layer.y ?? 0;
+  const lw = layer.width ?? source.width ?? fallbackWidth;
+  const lh = layer.height ?? source.height ?? fallbackHeight;
+
+  ctx.save();
+  ctx.globalAlpha = (layer.opacity ?? 100) / 100;
+  ctx.globalCompositeOperation = getCompositeOperation(layer.blendMode);
+  const cx = lx + lw / 2;
+  const cy = ly + lh / 2;
+  ctx.translate(cx, cy);
+  ctx.rotate(((layer.rotation || 0) * Math.PI) / 180);
+  ctx.drawImage(source, -lw / 2, -lh / 2, lw, lh);
+  ctx.restore();
+}
+
+/**
  * Composites all visible layers into a single flattened canvas
  */
 export function compositeAllVisibleLayers(layers, layerCanvasesRef, width, height) {
@@ -305,14 +379,8 @@ export function compositeAllVisibleLayers(layers, layerCanvasesRef, width, heigh
 
   layers.forEach((l) => {
     if (!l.visible) return;
-    const lCanvas = layerCanvasesRef.current[l.id];
-    if (lCanvas) {
-      ctx.save();
-      ctx.globalAlpha = l.opacity / 100;
-      ctx.globalCompositeOperation = getCompositeOperation(l.blendMode);
-      ctx.drawImage(lCanvas, 0, 0);
-      ctx.restore();
-    }
+    const lCanvas = layerCanvasesRef.current[l.id] || l.canvas;
+    drawLayerToContext(ctx, l, lCanvas, width, height);
   });
 
   return comp;

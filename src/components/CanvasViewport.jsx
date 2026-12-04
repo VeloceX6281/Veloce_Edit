@@ -7,7 +7,13 @@ import MarchingAntsOverlay from './MarchingAntsOverlay';
 import EyedropperLoupe from './EyedropperLoupe';
 import { getLayerContentBounds } from '../utils/transformUtils';
 import { computeMagicWandSelection } from '../utils/selectionUtils';
-import { getClippingBaseIndex, getCompositeOperation, createLiveTextLayer } from '../utils/layerUtils';
+import {
+  getClippingBaseIndex,
+  getCompositeOperation,
+  createLiveTextLayer,
+  drawLayerToContext,
+  compositeAllVisibleLayers
+} from '../utils/layerUtils';
 import { rgbToHex } from '../utils/colorUtils';
 import { applySpotHealing, applyMagicEraser } from '../utils/healingUtils';
 
@@ -78,11 +84,14 @@ export default function CanvasViewport({
   showPixelGrid = false,
   snapEnabled = true,
   lockGuides = false,
-  onOpenImportModal
+  onOpenImportModal,
+  renderCompositeRef
 }) {
+  const displayCanvasRef = useRef(null);
   const previewCanvasRef = useRef(null);
   const containerRef = useRef(null);
   const rawLayerBuffersRef = useRef({}); // Unclipped raw buffers for clipping masks
+  const moveDragRef = useRef(null);
 
   // Drawing state
   const isDrawingRef = useRef(false);
@@ -137,6 +146,67 @@ export default function CanvasViewport({
   // Crop State
   const [cropBox, setCropBox] = useState(null);
 
+  // Ensure every layer has an offscreen buffer in layerCanvasesRef (full-res for image layers, artboard-sized for pixel layers)
+  useEffect(() => {
+    layers.forEach((layer) => {
+      if (layer.canvas) {
+        layerCanvasesRef.current[layer.id] = layer.canvas;
+      } else if (!layerCanvasesRef.current[layer.id]) {
+        const off = document.createElement('canvas');
+        off.width = layer.width || canvasWidth;
+        off.height = layer.height || canvasHeight;
+        if (layer.isBackground) {
+          const ctx = off.getContext('2d', { willReadFrequently: true });
+          if (ctx) {
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, off.width, off.height);
+          }
+        }
+        layerCanvasesRef.current[layer.id] = off;
+      }
+    });
+  }, [layers, canvasWidth, canvasHeight, layerCanvasesRef]);
+
+  // Main compositing loop: draws every visible layer using its independent position, size, and rotation
+  const renderComposite = useCallback(() => {
+    const displayCanvas = displayCanvasRef.current;
+    if (!displayCanvas) return;
+    const ctx = displayCanvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.clearRect(0, 0, canvasWidth, canvasHeight);
+
+    layers.forEach((layer) => {
+      if (!layer.visible) return;
+      const lCanvas = layerCanvasesRef.current[layer.id] || layer.canvas;
+      if (transformState && layer.id === activeLayerId && transformState.box) {
+        const previewLayer = {
+          ...layer,
+          x: transformState.box.x,
+          y: transformState.box.y,
+          width: transformState.box.width,
+          height: transformState.box.height
+        };
+        drawLayerToContext(
+          ctx,
+          previewLayer,
+          transformState.offscreenCanvas || lCanvas,
+          canvasWidth,
+          canvasHeight
+        );
+      } else {
+        drawLayerToContext(ctx, layer, lCanvas, canvasWidth, canvasHeight);
+      }
+    });
+  }, [layers, canvasWidth, canvasHeight, activeLayerId, transformState, layerCanvasesRef]);
+
+  useEffect(() => {
+    if (renderCompositeRef) {
+      renderCompositeRef.current = renderComposite;
+    }
+    renderComposite();
+  }, [renderComposite, renderCompositeRef]);
+
   // Initialize Canvas & Background layer on mount
   useEffect(() => {
     const bgCanvas = layerCanvasesRef.current['layer_background'] || layerCanvasesRef.current[layers[0]?.id];
@@ -147,6 +217,7 @@ export default function CanvasViewport({
         ctx.fillRect(0, 0, bgCanvas.width, bgCanvas.height);
       }
     }
+    renderComposite();
     initHistory(layers, activeLayerId, canvasWidth, canvasHeight);
   }, []);
 
@@ -176,11 +247,27 @@ export default function CanvasViewport({
       }
 
       const ctx = displayCanvas.getContext('2d');
+      const lx = layer.x ?? 0;
+      const ly = layer.y ?? 0;
+      const lw = layer.width ?? displayCanvas.width;
+      const lh = layer.height ?? displayCanvas.height;
+      const rot = layer.rotation || 0;
+
       ctx.save();
-      ctx.clearRect(0, 0, canvasWidth, canvasHeight);
-      // 1. Draw base layer's alpha shape:
+      ctx.clearRect(0, 0, displayCanvas.width, displayCanvas.height);
+
+      // 1. Draw base layer's alpha shape in clipped layer's local buffer space:
+      ctx.save();
       ctx.globalCompositeOperation = 'source-over';
-      ctx.drawImage(baseCanvas, 0, 0);
+      if (lw > 0 && lh > 0) {
+        ctx.scale(displayCanvas.width / lw, displayCanvas.height / lh);
+        ctx.translate(lw / 2, lh / 2);
+        ctx.rotate((-rot * Math.PI) / 180);
+        ctx.translate(-(lx + lw / 2), -(ly + lh / 2));
+      }
+      drawLayerToContext(ctx, { ...baseLayer, opacity: 100, blendMode: 'normal' }, baseCanvas, canvasWidth, canvasHeight);
+      ctx.restore();
+
       // 2. Draw clipping content strictly into alpha letterforms/shape:
       ctx.globalCompositeOperation = 'source-in';
       ctx.drawImage(rawLayerBuffersRef.current[layer.id], 0, 0);
@@ -443,6 +530,41 @@ export default function CanvasViewport({
     return layerCanvasesRef.current[fallbackId] || null;
   }, [activeLayerId, layers, layerCanvasesRef]);
 
+  // Maps artboard coordinates into a layer's local uncropped buffer coordinates
+  const artboardToLayerCoords = useCallback((artboardX, artboardY, layer) => {
+    if (!layer) return { x: artboardX, y: artboardY, scaleX: 1, scaleY: 1 };
+    const lCanvas = layerCanvasesRef.current[layer.id] || layer.canvas;
+    if (!lCanvas) return { x: artboardX, y: artboardY, scaleX: 1, scaleY: 1 };
+
+    const lx = layer.x ?? 0;
+    const ly = layer.y ?? 0;
+    const lw = layer.width ?? lCanvas.width;
+    const lh = layer.height ?? lCanvas.height;
+    const rot = layer.rotation || 0;
+
+    if (lx === 0 && ly === 0 && lw === lCanvas.width && lh === lCanvas.height && rot === 0) {
+      return { x: artboardX, y: artboardY, scaleX: 1, scaleY: 1 };
+    }
+
+    const cx = lx + lw / 2;
+    const cy = ly + lh / 2;
+    const rad = (-rot * Math.PI) / 180;
+    const dx = artboardX - cx;
+    const dy = artboardY - cy;
+    const localDisplayX = dx * Math.cos(rad) - dy * Math.sin(rad) + lw / 2;
+    const localDisplayY = dx * Math.sin(rad) + dy * Math.cos(rad) + lh / 2;
+
+    const scaleX = lw > 0 ? lCanvas.width / lw : 1;
+    const scaleY = lh > 0 ? lCanvas.height / lh : 1;
+
+    return {
+      x: localDisplayX * scaleX,
+      y: localDisplayY * scaleY,
+      scaleX,
+      scaleY
+    };
+  }, [layerCanvasesRef]);
+
   // Convert client mouse coordinates to canvas coordinate space (with magnetic snapping)
   const getCanvasCoords = useCallback((e) => {
     const canvas = getActiveCanvas();
@@ -543,18 +665,14 @@ export default function CanvasViewport({
     off.width = size;
     off.height = size;
     const oCtx = off.getContext('2d', { willReadFrequently: true });
-
+    oCtx.save();
+    oCtx.translate(-sx, -sy);
     layers.forEach((l) => {
       if (!l.visible) return;
-      const lCanvas = layerCanvasesRef.current[l.id];
-      if (lCanvas) {
-        oCtx.save();
-        oCtx.globalAlpha = l.opacity / 100;
-        oCtx.globalCompositeOperation = getCompositeOperation(l.blendMode);
-        oCtx.drawImage(lCanvas, sx, sy, size, size, 0, 0, size, size);
-        oCtx.restore();
-      }
+      const lCanvas = layerCanvasesRef.current[l.id] || l.canvas;
+      drawLayerToContext(oCtx, l, lCanvas, canvasWidth, canvasHeight);
     });
+    oCtx.restore();
 
     const imgData = oCtx.getImageData(0, 0, size, size);
     const centerIdx = (half * size + half) * 4;
@@ -712,7 +830,7 @@ export default function CanvasViewport({
     activeLayerId
   ]);
 
-  // Move Tool Hit-Testing for Auto-Select: Layer
+  // Move Tool Hit-Testing for Auto-Select: Layer (accounts for independent layer bounds & rotation)
   const hitTestLayer = useCallback((x, y) => {
     for (let i = layers.length - 1; i >= 0; i--) {
       const l = layers[i];
@@ -728,12 +846,31 @@ export default function CanvasViewport({
         }
       }
 
-      // Pixel layer non-transparent test (alpha > 10)
-      const lCanvas = rawLayerBuffersRef.current[l.id] || layerCanvasesRef.current[l.id];
+      // Pixel / Image layer non-transparent test (alpha > 10)
+      const lCanvas = rawLayerBuffersRef.current[l.id] || layerCanvasesRef.current[l.id] || l.canvas;
       if (lCanvas) {
         try {
+          const lx = l.x ?? 0;
+          const ly = l.y ?? 0;
+          const lw = l.width ?? lCanvas.width;
+          const lh = l.height ?? lCanvas.height;
+          if (lw <= 0 || lh <= 0) continue;
+
+          const cx = lx + lw / 2;
+          const cy = ly + lh / 2;
+          const rad = -((l.rotation || 0) * Math.PI) / 180;
+          const dx = x - cx;
+          const dy = y - cy;
+          const localX = dx * Math.cos(rad) - dy * Math.sin(rad) + lw / 2;
+          const localY = dx * Math.sin(rad) + dy * Math.cos(rad) + lh / 2;
+
+          if (localX < 0 || localX >= lw || localY < 0 || localY >= lh) continue;
+
+          const px = Math.min(lCanvas.width - 1, Math.max(0, Math.floor((localX / lw) * lCanvas.width)));
+          const py = Math.min(lCanvas.height - 1, Math.max(0, Math.floor((localY / lh) * lCanvas.height)));
+
           const ctx = lCanvas.getContext('2d', { willReadFrequently: true });
-          const alpha = ctx.getImageData(x, y, 1, 1).data[3];
+          const alpha = ctx.getImageData(px, py, 1, 1).data[3];
           if (alpha > 10) {
             return l;
           }
@@ -747,8 +884,27 @@ export default function CanvasViewport({
 
   // Initialize Move & Free Transform on active layer
   const startTransform = useCallback(() => {
-    const activeCanvas = getActiveCanvas();
-    if (!activeCanvas) return;
+    const activeLayer = layers.find((l) => l.id === activeLayerId);
+    const activeCanvas = getActiveCanvas() || activeLayer?.canvas;
+    if (!activeCanvas || !activeLayer) return;
+
+    // Non-destructive transform for layers with independent bounds (e.g., imported image layers)
+    if (activeLayer.width != null && activeLayer.height != null) {
+      const box = {
+        x: activeLayer.x ?? 0,
+        y: activeLayer.y ?? 0,
+        width: activeLayer.width,
+        height: activeLayer.height
+      };
+      setTransformState({
+        box,
+        origBox: { ...box },
+        offscreenCanvas: activeCanvas,
+        isNonDestructive: true,
+        layerId: activeLayer.id
+      });
+      return;
+    }
 
     const bounds = getLayerContentBounds(activeCanvas);
     if (!bounds) return;
@@ -771,7 +927,7 @@ export default function CanvasViewport({
     );
 
     const ctx = activeCanvas.getContext('2d');
-    const isBackground = layers.find((l) => l.id === activeLayerId)?.isBackground;
+    const isBackground = activeLayer.isBackground;
     if (isBackground) {
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(bounds.x, bounds.y, bounds.width, bounds.height);
@@ -782,22 +938,47 @@ export default function CanvasViewport({
     setTransformState({
       box: { ...bounds },
       origBox: { ...bounds },
-      offscreenCanvas: offscreen
+      offscreenCanvas: offscreen,
+      isNonDestructive: false,
+      layerId: activeLayer.id
     });
   }, [getActiveCanvas, layers, activeLayerId]);
 
   // Auto-start transform if Move Tool and showTransformControls is active
   useEffect(() => {
-    if (activeTool === 'select' && showTransformControls && !transformState) {
-      startTransform();
+    if (activeTool === 'select' && showTransformControls) {
+      if (!transformState) {
+        startTransform();
+      } else if (transformState.layerId && transformState.layerId !== activeLayerId) {
+        commitTransform();
+      }
     } else if (activeTool !== 'select' && transformState) {
       commitTransform();
     }
-  }, [activeTool, showTransformControls]);
+  }, [activeTool, showTransformControls, activeLayerId, transformState]);
 
   // Commit Free Transform directly to active layer
   const commitTransform = useCallback(() => {
     if (!transformState) return;
+
+    if (transformState.isNonDestructive) {
+      const targetId = transformState.layerId || activeLayerId;
+      const updatedLayers = layers.map((l) =>
+        l.id === targetId
+          ? {
+              ...l,
+              x: transformState.box.x,
+              y: transformState.box.y,
+              width: transformState.box.width,
+              height: transformState.box.height
+            }
+          : l
+      );
+      setLayers(updatedLayers);
+      setTransformState(null);
+      pushSnapshot({ layers: updatedLayers }, 'Free Transform', 'transform');
+      return;
+    }
 
     const activeCanvas = getActiveCanvas();
     if (activeCanvas && transformState.offscreenCanvas) {
@@ -810,15 +991,21 @@ export default function CanvasViewport({
         transformState.box.height
       );
       refreshClippingMasks();
+      renderComposite();
       pushSnapshot({}, 'Free Transform', 'transform');
     }
 
     setTransformState(null);
-  }, [transformState, getActiveCanvas, pushSnapshot, refreshClippingMasks]);
+  }, [transformState, getActiveCanvas, pushSnapshot, refreshClippingMasks, renderComposite, layers, activeLayerId, setLayers]);
 
   // Cancel Free Transform
   const cancelTransform = useCallback(() => {
     if (!transformState) return;
+
+    if (transformState.isNonDestructive) {
+      setTransformState(null);
+      return;
+    }
 
     const activeCanvas = getActiveCanvas();
     if (activeCanvas && transformState.offscreenCanvas) {
@@ -831,13 +1018,14 @@ export default function CanvasViewport({
         transformState.origBox.height
       );
       refreshClippingMasks();
+      renderComposite();
     }
 
     setTransformState(null);
-  }, [transformState, getActiveCanvas, refreshClippingMasks]);
+  }, [transformState, getActiveCanvas, refreshClippingMasks, renderComposite]);
 
   // Render shape on context
-  const renderShape = useCallback((ctx, startX, startY, currX, currY, isShift) => {
+  const renderShape = useCallback((ctx, startX, startY, currX, currY, isShift, strokeWidth = brushSize) => {
     const dx = currX - startX;
     const dy = currY - startY;
     let w = dx;
@@ -857,7 +1045,7 @@ export default function CanvasViewport({
       ctx.globalCompositeOperation = 'source-atop';
     }
 
-    ctx.lineWidth = brushSize;
+    ctx.lineWidth = strokeWidth;
     ctx.strokeStyle = brushColor;
     ctx.fillStyle = shapeFillEnabled ? shapeFillColor : 'transparent';
     ctx.lineCap = 'round';
@@ -972,9 +1160,13 @@ export default function CanvasViewport({
     if (activeTool === 'spot_healing') {
       const activeCanvas = getActiveCanvas();
       if (!activeCanvas) return;
+      const currentLayerObj = layers.find((l) => l.id === activeLayerId);
+      const lCoords = artboardToLayerCoords(coords.x, coords.y, currentLayerObj);
+      const scaledRadius = Math.max(1, (brushSize / 2) * ((lCoords.scaleX + lCoords.scaleY) / 2));
       isDrawingRef.current = true;
-      applySpotHealing(activeCanvas, coords.x, coords.y, brushSize / 2);
+      applySpotHealing(activeCanvas, lCoords.x, lCoords.y, scaledRadius);
       refreshClippingMasks();
+      renderComposite();
       if (e.currentTarget.setPointerCapture) {
         e.currentTarget.setPointerCapture(e.pointerId);
       }
@@ -987,27 +1179,46 @@ export default function CanvasViewport({
       if (!activeCanvas) return;
       const currentLayerObj = layers.find((l) => l.id === activeLayerId);
       const isBg = currentLayerObj?.isBackground;
+      const lCoords = artboardToLayerCoords(coords.x, coords.y, currentLayerObj);
       applyMagicEraser({
         canvas: activeCanvas,
-        startX: coords.x,
-        startY: coords.y,
+        startX: Math.round(lCoords.x),
+        startY: Math.round(lCoords.y),
         tolerance: wandTolerance,
         contiguous: wandContiguous,
         isBackground: isBg,
         backgroundColor: backgroundColor
       });
       refreshClippingMasks();
+      renderComposite();
       pushSnapshot({}, 'Magic Eraser', 'magic_eraser');
       return;
     }
 
-    // 1. MOVE TOOL ('select' / 'V'): Auto-select layer
+    // 1. MOVE TOOL ('select' / 'V'): Auto-select layer & direct drag when Transform Controls are off
     if (activeTool === 'select') {
+      let targetLayer = layers.find((l) => l.id === activeLayerId);
       if (autoSelectLayer) {
         const hit = hitTestLayer(coords.x, coords.y);
-        if (hit && hit.id !== activeLayerId) {
-          if (transformState) commitTransform();
-          setActiveLayerId(hit.id);
+        if (hit) {
+          targetLayer = hit;
+          if (hit.id !== activeLayerId) {
+            if (transformState) commitTransform();
+            setActiveLayerId(hit.id);
+          }
+        }
+      }
+      if (!showTransformControls && targetLayer && !targetLayer.locks?.position) {
+        moveDragRef.current = {
+          layerId: targetLayer.id,
+          startX: coords.x,
+          startY: coords.y,
+          origX: targetLayer.x ?? 0,
+          origY: targetLayer.y ?? 0,
+          moved: false
+        };
+        if (e.currentTarget.setPointerCapture) {
+          e.currentTarget.setPointerCapture(e.pointerId);
         }
       }
       return;
@@ -1079,6 +1290,7 @@ export default function CanvasViewport({
     if (activeTool === 'dodge' || activeTool === 'burn' || activeTool === 'sponge') {
       isRetouchingRef.current = true;
       applyRetouch(coords.x, coords.y);
+      renderComposite();
       if (e.currentTarget.setPointerCapture) {
         e.currentTarget.setPointerCapture(e.pointerId);
       }
@@ -1090,18 +1302,7 @@ export default function CanvasViewport({
       if (e.altKey) {
         setCloneAnchor({ x: coords.x, y: coords.y });
         const sourceCanvas = cloneSampleMode === 'all'
-          ? (() => {
-              const comp = document.createElement('canvas');
-              comp.width = canvasWidth;
-              comp.height = canvasHeight;
-              const cCtx = comp.getContext('2d');
-              layers.forEach((l) => {
-                if (!l.visible) return;
-                const lc = layerCanvasesRef.current[l.id];
-                if (lc) cCtx.drawImage(lc, 0, 0);
-              });
-              return comp;
-            })()
+          ? compositeAllVisibleLayers(layers, layerCanvasesRef, canvasWidth, canvasHeight)
           : getActiveCanvas();
 
         cloneSourceCanvasRef.current = sourceCanvas;
@@ -1114,26 +1315,39 @@ export default function CanvasViewport({
       }
 
       isDrawingRef.current = true;
+      const currentLayerObj = layers.find((l) => l.id === activeLayerId);
+      const lCoords = artboardToLayerCoords(coords.x, coords.y, currentLayerObj);
+      const anchorCoords = cloneSampleMode === 'current'
+        ? artboardToLayerCoords(cloneAnchor.x, cloneAnchor.y, currentLayerObj)
+        : cloneAnchor;
       cloneOffsetRef.current = {
-        dx: cloneAnchor.x - coords.x,
-        dy: cloneAnchor.y - coords.y
+        dx: anchorCoords.x - lCoords.x,
+        dy: anchorCoords.y - lCoords.y
       };
 
       const activeCanvas = getActiveCanvas();
       if (activeCanvas && cloneSourceCanvasRef.current) {
         const ctx = activeCanvas.getContext('2d');
+        const scaledRadius = Math.max(1, (brushSize / 2) * ((lCoords.scaleX + lCoords.scaleY) / 2));
         ctx.save();
         applyMarqueeClip(ctx);
         ctx.globalAlpha = brushOpacity / 100;
         ctx.beginPath();
-        ctx.arc(coords.x, coords.y, Math.max(1, brushSize / 2), 0, Math.PI * 2);
+        ctx.arc(lCoords.x, lCoords.y, scaledRadius, 0, Math.PI * 2);
         ctx.clip();
         ctx.drawImage(
           cloneSourceCanvasRef.current,
-          cloneOffsetRef.current.dx,
-          cloneOffsetRef.current.dy
+          lCoords.x + cloneOffsetRef.current.dx - scaledRadius,
+          lCoords.y + cloneOffsetRef.current.dy - scaledRadius,
+          scaledRadius * 2,
+          scaledRadius * 2,
+          lCoords.x - scaledRadius,
+          lCoords.y - scaledRadius,
+          scaledRadius * 2,
+          scaledRadius * 2
         );
         ctx.restore();
+        renderComposite();
       }
 
       if (e.currentTarget.setPointerCapture) {
@@ -1236,6 +1450,7 @@ export default function CanvasViewport({
       ctx.restore();
 
       refreshClippingMasks();
+      renderComposite();
       pushSnapshot({}, 'Paint Bucket Fill', 'bucket');
       return;
     }
@@ -1245,9 +1460,13 @@ export default function CanvasViewport({
       const activeCanvas = getActiveCanvas();
       if (!activeCanvas) return;
 
+      const currentLayerObj = layers.find((l) => l.id === activeLayerId);
+      const lCoords = artboardToLayerCoords(coords.x, coords.y, currentLayerObj);
+      const brushScale = (lCoords.scaleX + lCoords.scaleY) / 2;
+
       isDrawingRef.current = true;
-      pointsRef.current = [coords];
-      lastMidPointRef.current = coords;
+      pointsRef.current = [lCoords];
+      lastMidPointRef.current = lCoords;
 
       const ctx = activeCanvas.getContext('2d');
       ctx.save();
@@ -1255,10 +1474,9 @@ export default function CanvasViewport({
 
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
-      ctx.lineWidth = brushSize;
+      ctx.lineWidth = brushSize * brushScale;
       ctx.globalAlpha = (brushOpacity / 100) * (brushFlow / 100);
 
-      const currentLayerObj = layers.find((l) => l.id === activeLayerId);
       const isBackground = currentLayerObj?.isBackground;
       const isTransparentLocked = currentLayerObj?.locks?.transparent;
 
@@ -1295,6 +1513,24 @@ export default function CanvasViewport({
     const coords = getCanvasCoords(e);
     lastMousePosRef.current = coords;
     setCursorPos({ x: coords.x, y: coords.y, inside: true });
+
+    // Move Tool direct layer drag (when Transform Controls are off)
+    if (moveDragRef.current && activeTool === 'select') {
+      const drag = moveDragRef.current;
+      const dx = Math.round(coords.x - drag.startX);
+      const dy = Math.round(coords.y - drag.startY);
+      if (dx !== 0 || dy !== 0) {
+        drag.moved = true;
+      }
+      setLayers((prev) =>
+        prev.map((l) =>
+          l.id === drag.layerId
+            ? { ...l, x: drag.origX + dx, y: drag.origY + dy }
+            : l
+        )
+      );
+      return;
+    }
 
     // Live Eyedropper Loupe Preview
     if (activeTool === 'eyedropper') {
@@ -1386,6 +1622,7 @@ export default function CanvasViewport({
     // Retouching Stroke (Dodge, Burn, Sponge)
     if (isRetouchingRef.current && (activeTool === 'dodge' || activeTool === 'burn' || activeTool === 'sponge')) {
       applyRetouch(coords.x, coords.y);
+      renderComposite();
       return;
     }
 
@@ -1434,20 +1671,30 @@ export default function CanvasViewport({
     if (isDrawingRef.current && activeTool === 'clone' && cloneSourceCanvasRef.current) {
       const activeCanvas = getActiveCanvas();
       if (!activeCanvas) return;
+      const currentLayerObj = layers.find((l) => l.id === activeLayerId);
+      const lCoords = artboardToLayerCoords(coords.x, coords.y, currentLayerObj);
+      const scaledRadius = Math.max(1, (brushSize / 2) * ((lCoords.scaleX + lCoords.scaleY) / 2));
       const ctx = activeCanvas.getContext('2d');
 
       ctx.save();
       applyMarqueeClip(ctx);
       ctx.globalAlpha = (brushOpacity / 100) * (brushFlow / 100);
       ctx.beginPath();
-      ctx.arc(coords.x, coords.y, Math.max(1, brushSize / 2), 0, Math.PI * 2);
+      ctx.arc(lCoords.x, lCoords.y, scaledRadius, 0, Math.PI * 2);
       ctx.clip();
       ctx.drawImage(
         cloneSourceCanvasRef.current,
-        cloneOffsetRef.current.dx,
-        cloneOffsetRef.current.dy
+        lCoords.x + cloneOffsetRef.current.dx - scaledRadius,
+        lCoords.y + cloneOffsetRef.current.dy - scaledRadius,
+        scaledRadius * 2,
+        scaledRadius * 2,
+        lCoords.x - scaledRadius,
+        lCoords.y - scaledRadius,
+        scaledRadius * 2,
+        scaledRadius * 2
       );
       ctx.restore();
+      renderComposite();
       return;
     }
 
@@ -1481,8 +1728,12 @@ export default function CanvasViewport({
     if (isDrawingRef.current && activeTool === 'spot_healing') {
       const activeCanvas = getActiveCanvas();
       if (activeCanvas) {
-        applySpotHealing(activeCanvas, coords.x, coords.y, brushSize / 2);
+        const currentLayerObj = layers.find((l) => l.id === activeLayerId);
+        const lCoords = artboardToLayerCoords(coords.x, coords.y, currentLayerObj);
+        const scaledRadius = Math.max(1, (brushSize / 2) * ((lCoords.scaleX + lCoords.scaleY) / 2));
+        applySpotHealing(activeCanvas, lCoords.x, lCoords.y, scaledRadius);
         refreshClippingMasks();
+        renderComposite();
       }
       return;
     }
@@ -1492,13 +1743,16 @@ export default function CanvasViewport({
       const activeCanvas = getActiveCanvas();
       if (!activeCanvas) return;
 
+      const currentLayerObj = layers.find((l) => l.id === activeLayerId);
+      const lCoords = artboardToLayerCoords(coords.x, coords.y, currentLayerObj);
+
       const points = pointsRef.current;
       const lastPoint = points[points.length - 1];
 
-      const dist = Math.hypot(coords.x - lastPoint.x, coords.y - lastPoint.y);
+      const dist = Math.hypot(lCoords.x - lastPoint.x, lCoords.y - lastPoint.y);
       if (dist < 1.5) return;
 
-      points.push(coords);
+      points.push(lCoords);
 
       const ctx = activeCanvas.getContext('2d');
       const p1 = points[points.length - 2];
@@ -1514,11 +1768,21 @@ export default function CanvasViewport({
       ctx.stroke();
 
       lastMidPointRef.current = midPoint;
+      renderComposite();
     }
   };
 
   // Pointer Up handler
   const handlePointerUp = (e) => {
+    if (moveDragRef.current) {
+      const wasMoved = moveDragRef.current.moved;
+      moveDragRef.current = null;
+      if (wasMoved) {
+        pushSnapshot({}, 'Move Layer', 'move');
+      }
+      return;
+    }
+
     if (isPanningRef.current) {
       isPanningRef.current = false;
       return;
@@ -1578,6 +1842,10 @@ export default function CanvasViewport({
           applyMarqueeClip(ctx);
 
           const currentLayerObj = layers.find((l) => l.id === activeLayerId);
+          const l1 = artboardToLayerCoords(p1.x, p1.y, currentLayerObj);
+          const l2 = artboardToLayerCoords(p2.x, p2.y, currentLayerObj);
+          const localDist = Math.hypot(l2.x - l1.x, l2.y - l1.y);
+
           if (currentLayerObj?.locks?.transparent) {
             ctx.globalCompositeOperation = 'source-atop';
           } else {
@@ -1587,9 +1855,9 @@ export default function CanvasViewport({
 
           let grad;
           if (gradientStyle === 'radial') {
-            grad = ctx.createRadialGradient(p1.x, p1.y, 0, p1.x, p1.y, Math.max(1, dist));
+            grad = ctx.createRadialGradient(l1.x, l1.y, 0, l1.x, l1.y, Math.max(1, localDist));
           } else {
-            grad = ctx.createLinearGradient(p1.x, p1.y, p2.x, p2.y);
+            grad = ctx.createLinearGradient(l1.x, l1.y, l2.x, l2.y);
           }
 
           const c1 = gradientReverse ? backgroundColor : foregroundColor;
@@ -1598,11 +1866,12 @@ export default function CanvasViewport({
           grad.addColorStop(1, c2);
 
           ctx.fillStyle = grad;
-          ctx.fillRect(0, 0, canvasWidth, canvasHeight);
+          ctx.fillRect(0, 0, activeCanvas.width, activeCanvas.height);
           if (marqueeSelection) ctx.restore();
           ctx.restore();
 
           refreshClippingMasks();
+          renderComposite();
           pushSnapshot({}, 'Gradient Fill', 'gradient');
         }
       }
@@ -1646,16 +1915,22 @@ export default function CanvasViewport({
 
       const activeCanvas = getActiveCanvas();
       if (activeCanvas) {
+        const currentLayerObj = layers.find((l) => l.id === activeLayerId);
+        const lStart = artboardToLayerCoords(shapeStartRef.current.x, shapeStartRef.current.y, currentLayerObj);
+        const lEnd = artboardToLayerCoords(coords.x, coords.y, currentLayerObj);
+        const scaledStroke = brushSize * ((lStart.scaleX + lStart.scaleY) / 2);
         const ctx = activeCanvas.getContext('2d');
         renderShape(
           ctx,
-          shapeStartRef.current.x,
-          shapeStartRef.current.y,
-          coords.x,
-          coords.y,
-          e.shiftKey
+          lStart.x,
+          lStart.y,
+          lEnd.x,
+          lEnd.y,
+          e.shiftKey,
+          scaledStroke
         );
         refreshClippingMasks();
+        renderComposite();
         const actionLabel = activeTool === 'circle' ? 'Circle Shape' : activeTool === 'line' ? 'Line Shape' : 'Rectangle Shape';
         pushSnapshot({}, actionLabel, activeTool);
       }
@@ -1692,8 +1967,9 @@ export default function CanvasViewport({
         const points = pointsRef.current;
 
         if (points.length === 1) {
+          const brushScale = ((points[0].scaleX ?? 1) + (points[0].scaleY ?? 1)) / 2;
           ctx.beginPath();
-          ctx.arc(points[0].x, points[0].y, Math.max(1, brushSize / 2), 0, Math.PI * 2);
+          ctx.arc(points[0].x, points[0].y, Math.max(1, (brushSize / 2) * brushScale), 0, Math.PI * 2);
           ctx.fill();
         } else if (points.length >= 2) {
           const lastPoint = points[points.length - 1];
@@ -1707,6 +1983,7 @@ export default function CanvasViewport({
         ctx.restore();
 
         refreshClippingMasks();
+        renderComposite();
         const actionLabel = activeTool === 'eraser' ? 'Eraser Stroke' : 'Brush Stroke';
         pushSnapshot({}, actionLabel, activeTool === 'eraser' ? 'eraser' : 'brush');
       }
@@ -1780,6 +2057,7 @@ export default function CanvasViewport({
       );
 
       refreshClippingMasks();
+      renderComposite();
       pushSnapshot({}, `Edit Text: ${textSnippet}`, 'text');
     } else {
       // Creating a new dedicated Text Layer
@@ -1808,6 +2086,7 @@ export default function CanvasViewport({
           });
         }
         refreshClippingMasks();
+        renderComposite();
         pushSnapshot(
           { layers: newLayers, activeLayerId: newTextLayer.id },
           `Text: ${textSnippet}`,
@@ -1903,7 +2182,7 @@ export default function CanvasViewport({
 
         {/* Artboard Container with Distinct 1px Border, Authentic Drop Shadow & Checkerboard Beneath Layers */}
         <div
-          className="relative bg-[#202020] overflow-hidden transition-transform duration-75 origin-center border border-[#383838]"
+          className="relative bg-[#202020] transition-transform duration-75 origin-center border border-[#383838]"
           style={{
             width: `${canvasWidth}px`,
             height: `${canvasHeight}px`,
@@ -1925,24 +2204,16 @@ export default function CanvasViewport({
             }}
           />
 
-          {/* Stacked Multi-Layer Canvases */}
-          {layers.map((layer) => (
-            <canvas
-              key={layer.id}
-              ref={(el) => {
-                if (el) layerCanvasesRef.current[layer.id] = el;
-              }}
-              width={canvasWidth}
-              height={canvasHeight}
-              style={{
-                display: layer.visible ? 'block' : 'none',
-                opacity: layer.opacity / 100,
-                mixBlendMode: layer.blendMode,
-                filter: filterString !== 'none' ? filterString : undefined
-              }}
-              className="absolute inset-0 block pointer-events-none"
-            />
-          ))}
+          {/* Single Composited Artboard Canvas (clips visually to artboard without cropping layer buffers) */}
+          <canvas
+            ref={displayCanvasRef}
+            width={canvasWidth}
+            height={canvasHeight}
+            style={{
+              filter: filterString !== 'none' ? filterString : undefined
+            }}
+            className="absolute inset-0 block pointer-events-none"
+          />
 
           {/* Live Preview Canvas for shapes, selections, gradients, and feedback */}
           <canvas
@@ -2020,6 +2291,7 @@ export default function CanvasViewport({
               onCommit={commitTransform}
               onCancel={cancelTransform}
               zoom={zoom}
+              hidePreviewCanvas={true}
             />
           )}
 

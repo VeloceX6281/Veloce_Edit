@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { getCompositeOperation } from '../utils/layerUtils';
+import { drawLayerToContext } from '../utils/layerUtils';
 
 export default function ExportModal({
   isOpen,
@@ -49,14 +49,8 @@ export default function ExportModal({
     // 2. Flatten all visible layers from bottom (index 0) to top
     layers.forEach((layer) => {
       if (!layer.visible) return;
-      const canvas = layerCanvasesRef.current[layer.id];
-      if (!canvas) return;
-
-      expCtx.save();
-      expCtx.globalAlpha = layer.opacity / 100;
-      expCtx.globalCompositeOperation = getCompositeOperation(layer.blendMode);
-      expCtx.drawImage(canvas, 0, 0);
-      expCtx.restore();
+      const canvas = layerCanvasesRef.current[layer.id] || layer.canvas;
+      drawLayerToContext(expCtx, layer, canvas, canvasWidth, canvasHeight);
     });
 
     // 3. Export to file format

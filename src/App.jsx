@@ -22,12 +22,14 @@ import { convertQuickMaskToSelection, featherSelection } from './utils/selection
 import {
   createInitialBackgroundLayer,
   createNewLayer,
+  createImageLayer,
   cloneCanvas,
   extractSelectionPixels,
   clearSelectionPixels,
   resampleCanvas,
   anchorCanvas,
   compositeAllVisibleLayers,
+  drawLayerToContext,
   applySelectionPathToContext,
   getCompositeOperation
 } from './utils/layerUtils';
@@ -72,6 +74,7 @@ export default function App() {
   const [layers, setLayers] = useState([createInitialBackgroundLayer()]);
   const [activeLayerId, setActiveLayerId] = useState('layer_background');
   const layerCanvasesRef = useRef({});
+  const renderCompositeRef = useRef(null);
 
   // Studio & Tool State
   const [activeTool, setActiveTool] = useState('brush');
@@ -189,7 +192,10 @@ export default function App() {
     canvasWidth,
     canvasHeight,
     layerCanvasesRef,
-    onRestoreSnapshot: handleRestoreSnapshot
+    onRestoreSnapshot: handleRestoreSnapshot,
+    onAfterRestore: useCallback(() => {
+      renderCompositeRef.current?.();
+    }, [])
   });
 
   // Color Swatch Operations (D = Default, X = Swap)
@@ -220,15 +226,26 @@ export default function App() {
 
     const newW = Math.round(cropBox.width);
     const newH = Math.round(cropBox.height);
+    const cropX = Math.round(cropBox.x);
+    const cropY = Math.round(cropBox.y);
 
     const croppedBuffers = {};
-    layers.forEach((layer) => {
+    const updatedLayers = layers.map((layer) => {
+      if (layer.width != null && layer.height != null) {
+        return {
+          ...layer,
+          x: (layer.x ?? 0) - cropX,
+          y: (layer.y ?? 0) - cropY
+        };
+      }
       const srcCanvas = layerCanvasesRef.current[layer.id];
       if (srcCanvas) {
         croppedBuffers[layer.id] = cropCanvas(srcCanvas, cropBox);
       }
+      return layer;
     });
 
+    setLayers(updatedLayers);
     setCanvasWidth(newW);
     setCanvasHeight(newH);
     setPan({ x: 0, y: 0 });
@@ -236,18 +253,16 @@ export default function App() {
     setMarqueeSelection(null);
 
     setTimeout(() => {
-      layers.forEach((layer) => {
-        const destCanvas = layerCanvasesRef.current[layer.id];
+      updatedLayers.forEach((layer) => {
         const croppedBuffer = croppedBuffers[layer.id];
-        if (destCanvas && croppedBuffer) {
-          const ctx = destCanvas.getContext('2d');
-          ctx.clearRect(0, 0, newW, newH);
-          ctx.drawImage(croppedBuffer, 0, 0);
+        if (croppedBuffer) {
+          layerCanvasesRef.current[layer.id] = croppedBuffer;
         }
       });
 
+      renderCompositeRef.current?.();
       pushSnapshot(
-        { canvasWidth: newW, canvasHeight: newH },
+        { layers: updatedLayers, canvasWidth: newW, canvasHeight: newH },
         'Crop Canvas',
         'crop'
       );
@@ -301,27 +316,35 @@ export default function App() {
     const activeLayer = layers.find((l) => l.id === activeLayerId);
     if (!activeLayer) return;
 
-    const duplicateLayer = createNewLayer(`${activeLayer.name} Copy`);
-    duplicateLayer.type = activeLayer.type;
+    const sourceCanvas = layerCanvasesRef.current[activeLayerId] || activeLayer.canvas;
+    const clonedCanvas = sourceCanvas ? cloneCanvas(sourceCanvas) : null;
+
+    const duplicateLayer = createNewLayer(`${activeLayer.name} Copy`, null, {
+      type: activeLayer.type,
+      x: activeLayer.x ?? 0,
+      y: activeLayer.y ?? 0,
+      width: activeLayer.width ?? null,
+      height: activeLayer.height ?? null,
+      rotation: activeLayer.rotation ?? 0,
+      canvas: activeLayer.canvas ? clonedCanvas : null
+    });
     duplicateLayer.textData = activeLayer.textData ? { ...activeLayer.textData } : undefined;
     duplicateLayer.blendMode = activeLayer.blendMode;
     duplicateLayer.opacity = activeLayer.opacity;
+
+    if (clonedCanvas) {
+      layerCanvasesRef.current[duplicateLayer.id] = clonedCanvas;
+    }
 
     const activeIndex = layers.findIndex((l) => l.id === activeLayerId);
     const newLayers = [...layers];
     newLayers.splice(activeIndex + 1, 0, duplicateLayer);
 
-    const sourceCanvas = layerCanvasesRef.current[activeLayerId];
-
     setLayers(newLayers);
     setActiveLayerId(duplicateLayer.id);
 
     setTimeout(() => {
-      const targetCanvas = layerCanvasesRef.current[duplicateLayer.id];
-      if (targetCanvas && sourceCanvas) {
-        const ctx = targetCanvas.getContext('2d');
-        ctx.drawImage(sourceCanvas, 0, 0);
-      }
+      renderCompositeRef.current?.();
       pushSnapshot(
         { layers: newLayers, activeLayerId: duplicateLayer.id },
         'Duplicate Layer',
@@ -517,15 +540,16 @@ export default function App() {
     const activeLayer = layers[activeIndex];
     const targetLayer = layers[activeIndex - 1];
 
-    const targetCanvas = layerCanvasesRef.current[targetLayer.id];
-    const activeCanvas = layerCanvasesRef.current[activeLayer.id];
+    const targetCanvas = layerCanvasesRef.current[targetLayer.id] || targetLayer.canvas;
+    const activeCanvas = layerCanvasesRef.current[activeLayer.id] || activeLayer.canvas;
 
     if (targetCanvas && activeCanvas) {
       const ctx = targetCanvas.getContext('2d');
+      const tx = targetLayer.x ?? 0;
+      const ty = targetLayer.y ?? 0;
       ctx.save();
-      ctx.globalAlpha = activeLayer.opacity / 100;
-      ctx.globalCompositeOperation = getCompositeOperation(activeLayer.blendMode);
-      ctx.drawImage(activeCanvas, 0, 0);
+      ctx.translate(-tx, -ty);
+      drawLayerToContext(ctx, activeLayer, activeCanvas, canvasWidth, canvasHeight);
       ctx.restore();
     }
 
@@ -555,14 +579,8 @@ export default function App() {
 
     layers.forEach((l) => {
       if (!l.visible) return;
-      const lCanvas = layerCanvasesRef.current[l.id];
-      if (lCanvas) {
-        ctx.save();
-        ctx.globalAlpha = l.opacity / 100;
-        ctx.globalCompositeOperation = getCompositeOperation(l.blendMode);
-        ctx.drawImage(lCanvas, 0, 0);
-        ctx.restore();
-      }
+      const lCanvas = layerCanvasesRef.current[l.id] || l.canvas;
+      drawLayerToContext(ctx, l, lCanvas, canvasWidth, canvasHeight);
     });
 
     const flattenedBg = createInitialBackgroundLayer();
@@ -702,6 +720,7 @@ export default function App() {
       const sourceCanvas = layerCanvasesRef.current[activeLayerId];
       if (sourceCanvas) {
         clearSelectionPixels(sourceCanvas, marqueeSelection, canvasWidth, canvasHeight);
+        renderCompositeRef.current?.();
         pushSnapshot({}, 'Cut Selection', 'edit');
       }
     } else {
@@ -778,31 +797,46 @@ export default function App() {
     const newH = Math.round(height);
     if (newW <= 0 || newH <= 0) return;
 
+    const scaleX = newW / canvasWidth;
+    const scaleY = newH / canvasHeight;
+
     const resampledCanvases = {};
-    layers.forEach((l) => {
+    const updatedLayers = layers.map((l) => {
+      if (l.width != null && l.height != null) {
+        return {
+          ...l,
+          x: Math.round((l.x ?? 0) * scaleX),
+          y: Math.round((l.y ?? 0) * scaleY),
+          width: Math.max(1, Math.round(l.width * scaleX)),
+          height: Math.max(1, Math.round(l.height * scaleY))
+        };
+      }
       const src = layerCanvasesRef.current[l.id];
       if (src) {
         resampledCanvases[l.id] = resampleCanvas(src, newW, newH);
       }
+      return l;
     });
 
+    setLayers(updatedLayers);
     setCanvasWidth(newW);
     setCanvasHeight(newH);
 
     setTimeout(() => {
-      layers.forEach((l) => {
+      updatedLayers.forEach((l) => {
         if (resampledCanvases[l.id]) {
           layerCanvasesRef.current[l.id] = resampledCanvases[l.id];
         }
       });
 
+      renderCompositeRef.current?.();
       pushSnapshot(
-        { canvasWidth: newW, canvasHeight: newH },
+        { layers: updatedLayers, canvasWidth: newW, canvasHeight: newH },
         `Image Size: ${newW}×${newH}`,
         'transform'
       );
     }, 40);
-  }, [layers, pushSnapshot]);
+  }, [layers, canvasWidth, canvasHeight, pushSnapshot]);
 
   // Canvas Size Dialog Commit (Alt+Ctrl+C)
   const handleCommitCanvasSize = useCallback(({ width, height, anchor, extensionColor }) => {
@@ -811,7 +845,11 @@ export default function App() {
     if (newW <= 0 || newH <= 0) return;
 
     const anchoredCanvases = {};
+    let anchorDx = 0;
+    let anchorDy = 0;
+
     layers.forEach((l) => {
+      if (l.width != null && l.height != null) return;
       const src = layerCanvasesRef.current[l.id];
       const res = anchorCanvas(
         src,
@@ -824,20 +862,35 @@ export default function App() {
         extensionColor
       );
       anchoredCanvases[l.id] = res.canvas;
+      anchorDx = res.dx;
+      anchorDy = res.dy;
     });
 
+    const updatedLayers = layers.map((l) => {
+      if (l.width != null && l.height != null) {
+        return {
+          ...l,
+          x: (l.x ?? 0) + anchorDx,
+          y: (l.y ?? 0) + anchorDy
+        };
+      }
+      return l;
+    });
+
+    setLayers(updatedLayers);
     setCanvasWidth(newW);
     setCanvasHeight(newH);
 
     setTimeout(() => {
-      layers.forEach((l) => {
+      updatedLayers.forEach((l) => {
         if (anchoredCanvases[l.id]) {
           layerCanvasesRef.current[l.id] = anchoredCanvases[l.id];
         }
       });
 
+      renderCompositeRef.current?.();
       pushSnapshot(
-        { canvasWidth: newW, canvasHeight: newH },
+        { layers: updatedLayers, canvasWidth: newW, canvasHeight: newH },
         `Canvas Size: ${newW}×${newH}`,
         'crop'
       );
@@ -864,9 +917,10 @@ export default function App() {
     }
 
     ctx.fillStyle = color;
-    ctx.fillRect(0, 0, canvasWidth, canvasHeight);
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
     ctx.restore();
 
+    renderCompositeRef.current?.();
     pushSnapshot({}, 'Fill Selection', 'bucket');
   }, [activeLayerId, marqueeSelection, canvasWidth, canvasHeight, pushSnapshot]);
 
@@ -976,6 +1030,7 @@ export default function App() {
           ctx.drawImage(src, 0, 0, w, h);
         }
       }
+      renderCompositeRef.current?.();
       pushSnapshot(
         {
           layers: newLayers,
@@ -993,33 +1048,45 @@ export default function App() {
     }, 50);
   }, [pendingImageMeta, pushSnapshot]);
 
-  // Image Import: Insert as New Layer
+  // Image Import: Insert as New Layer (Non-destructive full-resolution buffer + centered independent bounds)
   const handleInsertAsLayer = useCallback((canvas, imgWidth, imgHeight, fileName) => {
     const src = canvas || pendingImageMeta?.canvas || pendingImageMeta?.imgElement;
     const rawName = fileName || pendingImageMeta?.name || 'Imported Layer';
     const cleanName = rawName.replace(/\.[^/.]+$/, '');
-    const newLayer = createNewLayer(cleanName);
+
+    const w = imgWidth || src?.naturalWidth || src?.width || pendingImageMeta?.width || canvasWidth;
+    const h = imgHeight || src?.naturalHeight || src?.height || pendingImageMeta?.height || canvasHeight;
+
+    // Store full native resolution uncropped buffer
+    let fullResCanvas;
+    if (src instanceof HTMLCanvasElement && src.width === w && src.height === h) {
+      fullResCanvas = src;
+    } else {
+      fullResCanvas = document.createElement('canvas');
+      fullResCanvas.width = w;
+      fullResCanvas.height = h;
+      const ctx = fullResCanvas.getContext('2d');
+      if (src) {
+        ctx.drawImage(src, 0, 0, w, h);
+      }
+    }
+
+    const newLayer = createImageLayer({
+      name: cleanName,
+      canvas: fullResCanvas,
+      canvasWidth,
+      canvasHeight
+    });
+
+    layerCanvasesRef.current[newLayer.id] = fullResCanvas;
     const newLayers = [...layers, newLayer];
 
     setLayers(newLayers);
     setActiveLayerId(newLayer.id);
     setIsImportModalOpen(false);
 
-    const w = imgWidth || pendingImageMeta?.width || src?.naturalWidth || src?.width || canvasWidth;
-    const h = imgHeight || pendingImageMeta?.height || src?.naturalHeight || src?.height || canvasHeight;
-
     setTimeout(() => {
-      const destCanvas = layerCanvasesRef.current[newLayer.id];
-      if (destCanvas && src) {
-        const ctx = destCanvas.getContext('2d');
-        const scale = Math.min(canvasWidth / w, canvasHeight / h, 1.0);
-        const drawW = Math.round(w * scale);
-        const drawH = Math.round(h * scale);
-        const drawX = Math.round((canvasWidth - drawW) / 2);
-        const drawY = Math.round((canvasHeight - drawH) / 2);
-
-        ctx.drawImage(src, 0, 0, w, h, drawX, drawY, drawW, drawH);
-      }
+      renderCompositeRef.current?.();
       pushSnapshot(
         { layers: newLayers, activeLayerId: newLayer.id },
         'Import Image Layer',
@@ -1029,7 +1096,7 @@ export default function App() {
         URL.revokeObjectURL(pendingImageMeta.objectUrl);
       }
       setPendingImageMeta(null);
-    }, 50);
+    }, 40);
   }, [pendingImageMeta, layers, canvasWidth, canvasHeight, pushSnapshot]);
 
   const handleOpenAsNewProject = handleOpenAsProject;
@@ -1058,6 +1125,7 @@ export default function App() {
     ctx.restore();
 
     setAdjustments(DEFAULT_ADJUSTMENTS);
+    renderCompositeRef.current?.();
     pushSnapshot({}, 'Bake Adjustments', 'filter');
   }, [activeLayerId, adjustments, pushSnapshot]);
 
@@ -1089,6 +1157,7 @@ export default function App() {
     if (params.preview) {
       applyLevels(canvas, params.inBlack, params.inGamma, params.inWhite, params.outBlack, params.outWhite);
     }
+    renderCompositeRef.current?.();
   }, [getActiveCanvas]);
 
   const handleApplyLevels = useCallback((params) => {
@@ -1098,6 +1167,7 @@ export default function App() {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(originalLayerBufferRef.current, 0, 0);
       applyLevels(canvas, params.inBlack, params.inGamma, params.inWhite, params.outBlack, params.outWhite);
+      renderCompositeRef.current?.();
       pushSnapshot({}, 'Levels Adjustment', 'levels');
     }
     originalLayerBufferRef.current = null;
@@ -1110,6 +1180,7 @@ export default function App() {
       const ctx = canvas.getContext('2d');
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(originalLayerBufferRef.current, 0, 0);
+      renderCompositeRef.current?.();
     }
     originalLayerBufferRef.current = null;
     setIsLevelsModalOpen(false);
@@ -1132,6 +1203,7 @@ export default function App() {
     if (params.preview) {
       applyCurves(canvas, params.points);
     }
+    renderCompositeRef.current?.();
   }, [getActiveCanvas]);
 
   const handleApplyCurves = useCallback((params) => {
@@ -1141,6 +1213,7 @@ export default function App() {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(originalLayerBufferRef.current, 0, 0);
       applyCurves(canvas, params.points);
+      renderCompositeRef.current?.();
       pushSnapshot({}, 'Curves Adjustment', 'curves');
     }
     originalLayerBufferRef.current = null;
@@ -1153,6 +1226,7 @@ export default function App() {
       const ctx = canvas.getContext('2d');
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(originalLayerBufferRef.current, 0, 0);
+      renderCompositeRef.current?.();
     }
     originalLayerBufferRef.current = null;
     setIsCurvesModalOpen(false);
@@ -1175,6 +1249,7 @@ export default function App() {
     if (params.preview) {
       applyHueSaturation(canvas, params.hue, params.saturation, params.lightness, params.colorize);
     }
+    renderCompositeRef.current?.();
   }, [getActiveCanvas]);
 
   const handleApplyHueSat = useCallback((params) => {
@@ -1184,6 +1259,7 @@ export default function App() {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(originalLayerBufferRef.current, 0, 0);
       applyHueSaturation(canvas, params.hue, params.saturation, params.lightness, params.colorize);
+      renderCompositeRef.current?.();
       pushSnapshot({}, 'Hue/Saturation Adjustment', 'huesat');
     }
     originalLayerBufferRef.current = null;
@@ -1196,6 +1272,7 @@ export default function App() {
       const ctx = canvas.getContext('2d');
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(originalLayerBufferRef.current, 0, 0);
+      renderCompositeRef.current?.();
     }
     originalLayerBufferRef.current = null;
     setIsHueSatModalOpen(false);
@@ -1218,6 +1295,7 @@ export default function App() {
     if (params.preview) {
       applyColorBalance(canvas, params.shadows, params.midtones, params.highlights, params.preserveLuminosity);
     }
+    renderCompositeRef.current?.();
   }, [getActiveCanvas]);
 
   const handleApplyColorBalance = useCallback((params) => {
@@ -1227,6 +1305,7 @@ export default function App() {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(originalLayerBufferRef.current, 0, 0);
       applyColorBalance(canvas, params.shadows, params.midtones, params.highlights, params.preserveLuminosity);
+      renderCompositeRef.current?.();
       pushSnapshot({}, 'Color Balance Adjustment', 'colorbalance');
     }
     originalLayerBufferRef.current = null;
@@ -1239,6 +1318,7 @@ export default function App() {
       const ctx = canvas.getContext('2d');
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(originalLayerBufferRef.current, 0, 0);
+      renderCompositeRef.current?.();
     }
     originalLayerBufferRef.current = null;
     setIsColorBalanceModalOpen(false);
@@ -1249,6 +1329,7 @@ export default function App() {
     const canvas = getActiveCanvas();
     if (!canvas) return;
     applyDesaturate(canvas);
+    renderCompositeRef.current?.();
     pushSnapshot({}, 'Desaturate', 'desaturate');
   }, [getActiveCanvas, pushSnapshot]);
 
@@ -1257,6 +1338,7 @@ export default function App() {
     const canvas = getActiveCanvas();
     if (!canvas) return;
     applyInvertColors(canvas);
+    renderCompositeRef.current?.();
     pushSnapshot({}, 'Invert Colors', 'adjustments');
   }, [getActiveCanvas, pushSnapshot]);
 
@@ -1265,6 +1347,7 @@ export default function App() {
     const canvas = getActiveCanvas();
     if (!canvas) return;
     applyAutoTone(canvas);
+    renderCompositeRef.current?.();
     pushSnapshot({}, 'Auto Tone', 'adjustments');
   }, [getActiveCanvas, pushSnapshot]);
 
@@ -2179,6 +2262,7 @@ export default function App() {
           snapEnabled={snapEnabled}
           lockGuides={lockGuides}
           onOpenImportModal={handleOpenImportModal}
+          renderCompositeRef={renderCompositeRef}
         />
 
         {/* Pure Canvas Mode Escape Pill Banner */}
