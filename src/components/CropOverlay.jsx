@@ -126,6 +126,8 @@ export default function CropOverlay({
         dragState.type
       );
 
+      let guidesToShow = snap.activeSmartGuides;
+
       if (dragState.type === 'move') {
         newX = Math.max(0, Math.min(canvasWidth - newW, snap.snappedX));
         newY = Math.max(0, Math.min(canvasHeight - newH, snap.snappedY));
@@ -150,9 +152,30 @@ export default function CropOverlay({
             newY = bottomEdge - newH;
           }
         }
+        if (ratio && (snap.dx !== 0 || snap.dy !== 0)) {
+          const preferH =
+            snap.dx === 0 ||
+            dragState.type === 'n' ||
+            dragState.type === 's' ||
+            (snap.dy !== 0 && Math.abs(snap.dy) < Math.abs(snap.dx));
+
+          if (preferH) {
+            newW = Math.max(20, Math.round(newH * ratio));
+            if (dragState.type.includes('w')) {
+              newX = orig.x + (orig.width - newW);
+            }
+            guidesToShow = guidesToShow.filter((g) => g.orientation === 'horizontal');
+          } else {
+            newH = Math.max(20, Math.round(newW / ratio));
+            if (dragState.type.includes('n')) {
+              newY = orig.y + (orig.height - newH);
+            }
+            guidesToShow = guidesToShow.filter((g) => g.orientation === 'vertical');
+          }
+        }
       }
 
-      onSmartGuidesChange?.(snap.activeSmartGuides);
+      onSmartGuidesChange?.(guidesToShow);
     } else {
       onSmartGuidesChange?.([]);
     }
@@ -186,16 +209,18 @@ export default function CropOverlay({
     const handleKeyDown = (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();
+        onSmartGuidesChange?.([]);
         onCommitCrop();
       } else if (e.key === 'Escape') {
         e.preventDefault();
+        onSmartGuidesChange?.([]);
         onCancel();
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [onCommitCrop, onCancel]);
+  }, [onCommitCrop, onCancel, onSmartGuidesChange]);
 
   if (!cropBox) return null;
 
@@ -204,6 +229,7 @@ export default function CropOverlay({
       className="absolute inset-0 pointer-events-auto z-40 select-none overflow-hidden"
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerUp}
     >
       {/* Darkened backdrop overlay around the crop area */}
       <div

@@ -985,6 +985,7 @@ export default function CanvasViewport({
 
   // Commit Free Transform directly to active layer
   const commitTransform = useCallback(() => {
+    setSmartGuides([]);
     if (!transformState) return;
 
     if (transformState.isNonDestructive) {
@@ -1026,6 +1027,7 @@ export default function CanvasViewport({
 
   // Cancel Free Transform
   const cancelTransform = useCallback(() => {
+    setSmartGuides([]);
     if (!transformState) return;
 
     if (transformState.isNonDestructive) {

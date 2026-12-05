@@ -185,6 +185,8 @@ export default function TransformOverlay({
         dragState.type
       );
 
+      let guidesToShow = snap.activeSmartGuides;
+
       if (dragState.type === 'move') {
         newX = snap.snappedX;
         newY = snap.snappedY;
@@ -208,16 +210,23 @@ export default function TransformOverlay({
           }
         }
         if (isProportional && (snap.dx !== 0 || snap.dy !== 0)) {
-          const preferH = snap.dx === 0 || dragState.type === 'n' || dragState.type === 's';
+          const preferH =
+            snap.dx === 0 ||
+            dragState.type === 'n' ||
+            dragState.type === 's' ||
+            (snap.dy !== 0 && Math.abs(snap.dy) < Math.abs(snap.dx));
           const constrained = applyProportional(dragState.type, newW, newH, preferH);
           newX = constrained.x;
           newY = constrained.y;
           newW = constrained.width;
           newH = constrained.height;
+          guidesToShow = guidesToShow.filter((g) =>
+            preferH ? g.orientation === 'horizontal' : g.orientation === 'vertical'
+          );
         }
       }
 
-      onSmartGuidesChange?.(snap.activeSmartGuides);
+      onSmartGuidesChange?.(guidesToShow);
     } else {
       onSmartGuidesChange?.([]);
     }
@@ -251,16 +260,18 @@ export default function TransformOverlay({
     const handleKeyDown = (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();
+        onSmartGuidesChange?.([]);
         onCommit();
       } else if (e.key === 'Escape') {
         e.preventDefault();
+        onSmartGuidesChange?.([]);
         onCancel();
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [onCommit, onCancel]);
+  }, [onCommit, onCancel, onSmartGuidesChange]);
 
   if (!box) return null;
 
@@ -269,6 +280,7 @@ export default function TransformOverlay({
       className={`absolute inset-0 z-40 select-none ${dragState ? 'pointer-events-auto' : 'pointer-events-none'}`}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerUp}
     >
       {/* Interactive Transform Bounding Box */}
       <div
