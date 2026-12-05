@@ -79,7 +79,7 @@ export default function App() {
   const renderCompositeRef = useRef(null);
 
   // Studio & Tool State
-  const [activeTool, setActiveTool] = useState('brush');
+  const [activeTool, setActiveTool] = useState('select');
   const [activeTab, setActiveTab] = useState('layers');
   const [brushSize, setBrushSize] = useState(12);
   const [shapeFillEnabled, setShapeFillEnabled] = useState(false);
@@ -744,6 +744,7 @@ export default function App() {
       const newLayers = [bg];
       setLayers(newLayers);
       setActiveLayerId(bg.id);
+      setActiveTool('select');
       setMarqueeSelection(null);
       setCanvasWidth(800);
       setCanvasHeight(500);
@@ -1152,6 +1153,7 @@ export default function App() {
 
     setLayers(newLayers);
     setActiveLayerId(bgLayer.id);
+    setActiveTool('select');
     setMarqueeSelection(null);
     setIsImportModalOpen(false);
 

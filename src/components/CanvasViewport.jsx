@@ -886,11 +886,11 @@ export default function CanvasViewport({
     return null;
   }, [layers, layerCanvasesRef]);
 
-  // Initialize Move & Free Transform on active layer
+  // Initialize Move & Free Transform on active layer (skip locked/background layers)
   const startTransform = useCallback(() => {
     const activeLayer = layers.find((l) => l.id === activeLayerId);
     const activeCanvas = getActiveCanvas() || activeLayer?.canvas;
-    if (!activeCanvas || !activeLayer) return;
+    if (!activeCanvas || !activeLayer || activeLayer.isBackground || activeLayer.locks?.position) return;
 
     // Non-destructive transform for layers with independent bounds (e.g., imported image layers)
     if (activeLayer.width != null && activeLayer.height != null) {
@@ -1212,7 +1212,7 @@ export default function CanvasViewport({
           }
         }
       }
-      if (!showTransformControls && targetLayer && !targetLayer.locks?.position) {
+      if (!showTransformControls && targetLayer && !targetLayer.isBackground && !targetLayer.locks?.position) {
         moveDragRef.current = {
           layerId: targetLayer.id,
           startX: coords.x,
@@ -1968,8 +1968,8 @@ export default function CanvasViewport({
       return;
     }
 
-    // Commit Brush / Eraser stroke
-    if (isDrawingRef.current) {
+    // Commit Brush / Eraser stroke (strictly guarded to activeTool === 'brush' | 'eraser')
+    if (isDrawingRef.current && (activeTool === 'brush' || activeTool === 'eraser')) {
       const activeCanvas = getActiveCanvas();
       if (activeCanvas) {
         const ctx = activeCanvas.getContext('2d');
