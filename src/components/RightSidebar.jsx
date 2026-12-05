@@ -60,6 +60,11 @@ export default function RightSidebar({
   onToggleLockTransparency,
   onLayerViaCopy,
   onLayerViaCut,
+  onAddLayerMask,
+  onSelectLayerMaskMode,
+  onToggleMaskEnabled,
+  onDeleteLayerMask,
+  onApplyLayerMask,
   // Visual History props
   historyList = [],
   currentIndex = 0,
@@ -456,6 +461,11 @@ export default function RightSidebar({
           onLayerViaCopy={onLayerViaCopy}
           onLayerViaCut={onLayerViaCut}
           onOpenAdjustments={() => setMidTab('adjustments')}
+          onAddLayerMask={onAddLayerMask}
+          onSelectLayerMaskMode={onSelectLayerMaskMode}
+          onToggleMaskEnabled={onToggleMaskEnabled}
+          onDeleteLayerMask={onDeleteLayerMask}
+          onApplyLayerMask={onApplyLayerMask}
         />
       </div>
     </aside>

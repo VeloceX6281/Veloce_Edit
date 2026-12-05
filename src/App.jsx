@@ -23,6 +23,8 @@ import {
   createInitialBackgroundLayer,
   createNewLayer,
   createImageLayer,
+  createMaskCanvas,
+  applyMaskLuminanceToCanvas,
   cloneCanvas,
   extractSelectionPixels,
   clearSelectionPixels,
@@ -150,10 +152,14 @@ export default function App() {
   // Computed live filter CSS string for non-destructive GPU preview
   const filterString = getFilterCSSString(adjustments);
 
-  // Helper to retrieve active layer canvas
+  // Helper to retrieve active layer canvas (routes to maskCanvas when editing a Layer Mask)
   const getActiveCanvas = useCallback(() => {
+    const activeLayer = layers.find((l) => l.id === activeLayerId);
+    if (activeLayer?.editingMask && activeLayer?.maskCanvas) {
+      return activeLayer.maskCanvas;
+    }
     return layerCanvasesRef.current[activeLayerId] || null;
-  }, [activeLayerId]);
+  }, [activeLayerId, layers]);
 
   // Fit Canvas to Screen
   const handleFitToScreen = useCallback(() => {
@@ -326,7 +332,10 @@ export default function App() {
       width: activeLayer.width ?? null,
       height: activeLayer.height ?? null,
       rotation: activeLayer.rotation ?? 0,
-      canvas: activeLayer.canvas ? clonedCanvas : null
+      canvas: activeLayer.canvas ? clonedCanvas : null,
+      maskCanvas: activeLayer.maskCanvas ? cloneCanvas(activeLayer.maskCanvas) : null,
+      maskEnabled: activeLayer.maskEnabled ?? true,
+      editingMask: false
     });
     duplicateLayer.textData = activeLayer.textData ? { ...activeLayer.textData } : undefined;
     duplicateLayer.blendMode = activeLayer.blendMode;
@@ -897,9 +906,135 @@ export default function App() {
     }, 40);
   }, [layers, canvasWidth, canvasHeight, pushSnapshot]);
 
+  // Layer Mask Operations (Phase 7A)
+  const handleAddLayerMask = useCallback(() => {
+    const activeLayer = layers.find((l) => l.id === activeLayerId);
+    if (!activeLayer) return;
+
+    if (activeLayer.maskCanvas) {
+      const updated = layers.map((l) =>
+        l.id === activeLayer.id ? { ...l, editingMask: true } : { ...l, editingMask: false }
+      );
+      setLayers(updated);
+      setForegroundColor('#ffffff');
+      setBackgroundColor('#000000');
+      return;
+    }
+
+    const layerCanvas = layerCanvasesRef.current[activeLayer.id] || activeLayer.canvas;
+    const maskW = layerCanvas?.width || canvasWidth;
+    const maskH = layerCanvas?.height || canvasHeight;
+
+    let maskCanvas;
+    if (marqueeSelection && marqueeSelection.width > 0 && marqueeSelection.height > 0) {
+      maskCanvas = createMaskCanvas(maskW, maskH, '#000000');
+      const mCtx = maskCanvas.getContext('2d', { willReadFrequently: true });
+      if (mCtx) {
+        mCtx.save();
+        const lx = activeLayer.x ?? 0;
+        const ly = activeLayer.y ?? 0;
+        const lw = activeLayer.width ?? maskW;
+        const lh = activeLayer.height ?? maskH;
+        const rot = activeLayer.rotation || 0;
+        if (lw > 0 && lh > 0) {
+          mCtx.scale(maskW / lw, maskH / lh);
+          mCtx.translate(lw / 2, lh / 2);
+          mCtx.rotate((-rot * Math.PI) / 180);
+          mCtx.translate(-(lx + lw / 2), -(ly + lh / 2));
+        }
+        applySelectionPathToContext(mCtx, marqueeSelection, canvasWidth, canvasHeight);
+        mCtx.fillStyle = '#ffffff';
+        mCtx.fillRect(0, 0, canvasWidth, canvasHeight);
+        mCtx.restore();
+      }
+    } else {
+      maskCanvas = createMaskCanvas(maskW, maskH, '#ffffff');
+    }
+
+    const updatedLayers = layers.map((l) =>
+      l.id === activeLayer.id
+        ? { ...l, maskCanvas, maskEnabled: true, editingMask: true }
+        : { ...l, editingMask: false }
+    );
+    setLayers(updatedLayers);
+    setForegroundColor('#ffffff');
+    setBackgroundColor('#000000');
+    setTimeout(() => {
+      renderCompositeRef.current?.();
+      pushSnapshot({ layers: updatedLayers }, 'Add Layer Mask', 'layer');
+    }, 20);
+  }, [layers, activeLayerId, canvasWidth, canvasHeight, marqueeSelection, pushSnapshot]);
+
+  const handleSelectLayerMaskMode = useCallback((layerId, editingMask) => {
+    setActiveLayerId(layerId);
+    setLayers((prev) =>
+      prev.map((l) =>
+        l.id === layerId
+          ? { ...l, editingMask: Boolean(editingMask && l.maskCanvas) }
+          : { ...l, editingMask: false }
+      )
+    );
+    if (editingMask) {
+      setForegroundColor('#ffffff');
+      setBackgroundColor('#000000');
+    }
+  }, []);
+
+  const handleToggleMaskEnabled = useCallback((layerId) => {
+    const updatedLayers = layers.map((l) =>
+      l.id === layerId && l.maskCanvas
+        ? { ...l, maskEnabled: l.maskEnabled === false ? true : false }
+        : l
+    );
+    setLayers(updatedLayers);
+    setTimeout(() => {
+      renderCompositeRef.current?.();
+      pushSnapshot({ layers: updatedLayers }, 'Toggle Layer Mask', 'layer');
+    }, 20);
+  }, [layers, pushSnapshot]);
+
+  const handleDeleteLayerMask = useCallback((layerId) => {
+    const updatedLayers = layers.map((l) =>
+      l.id === layerId
+        ? { ...l, maskCanvas: null, maskEnabled: true, editingMask: false }
+        : l
+    );
+    setLayers(updatedLayers);
+    setTimeout(() => {
+      renderCompositeRef.current?.();
+      pushSnapshot({ layers: updatedLayers }, 'Delete Layer Mask', 'layer');
+    }, 20);
+  }, [layers, pushSnapshot]);
+
+  const handleApplyLayerMask = useCallback((layerId) => {
+    const targetLayer = layers.find((l) => l.id === layerId);
+    if (!targetLayer || !targetLayer.maskCanvas) return;
+
+    const srcCanvas = layerCanvasesRef.current[layerId] || targetLayer.canvas;
+    if (srcCanvas) {
+      const baked = applyMaskLuminanceToCanvas(srcCanvas, targetLayer.maskCanvas);
+      const ctx = srcCanvas.getContext('2d');
+      if (ctx && baked) {
+        ctx.clearRect(0, 0, srcCanvas.width, srcCanvas.height);
+        ctx.drawImage(baked, 0, 0);
+      }
+    }
+
+    const updatedLayers = layers.map((l) =>
+      l.id === layerId
+        ? { ...l, maskCanvas: null, maskEnabled: true, editingMask: false }
+        : l
+    );
+    setLayers(updatedLayers);
+    setTimeout(() => {
+      renderCompositeRef.current?.();
+      pushSnapshot({ layers: updatedLayers }, 'Apply Layer Mask', 'layer');
+    }, 20);
+  }, [layers, pushSnapshot]);
+
   // Fill Dialog Commit (Shift+F5)
   const handleCommitFill = useCallback(({ color, blendMode, opacity, preserveTransparency }) => {
-    const canvas = layerCanvasesRef.current[activeLayerId];
+    const canvas = getActiveCanvas();
     if (!canvas) return;
 
     const ctx = canvas.getContext('2d');
@@ -922,7 +1057,7 @@ export default function App() {
 
     renderCompositeRef.current?.();
     pushSnapshot({}, 'Fill Selection', 'bucket');
-  }, [activeLayerId, marqueeSelection, canvasWidth, canvasHeight, pushSnapshot]);
+  }, [getActiveCanvas, marqueeSelection, canvasWidth, canvasHeight, pushSnapshot]);
 
   // Save Project as JSON (Ctrl+S)
   const handleSaveProject = useCallback(() => {
@@ -2317,6 +2452,11 @@ export default function App() {
             onToggleLockTransparency={handleToggleLockTransparency}
             onLayerViaCopy={handleLayerViaCopy}
             onLayerViaCut={handleLayerViaCut}
+            onAddLayerMask={handleAddLayerMask}
+            onSelectLayerMaskMode={handleSelectLayerMaskMode}
+            onToggleMaskEnabled={handleToggleMaskEnabled}
+            onDeleteLayerMask={handleDeleteLayerMask}
+            onApplyLayerMask={handleApplyLayerMask}
             historyList={historyList}
             currentIndex={currentIndex}
             onJumpToIndex={jumpToIndex}

@@ -44,6 +44,7 @@ export function useCanvasHistory({
     const h = overrideData.canvasHeight || canvasHeight;
 
     const layerPixelData = {};
+    const layerMaskData = {};
 
     currentLayers.forEach((layer) => {
       const canvas = layerCanvasesRef.current[layer.id];
@@ -54,6 +55,16 @@ export function useCanvasHistory({
             layerPixelData[layer.id] = ctx.getImageData(0, 0, canvas.width, canvas.height);
           } catch (e) {
             console.error(`Error reading pixel data for ${layer.name}:`, e);
+          }
+        }
+      }
+      if (layer.maskCanvas) {
+        const mCtx = layer.maskCanvas.getContext('2d', { willReadFrequently: true });
+        if (mCtx) {
+          try {
+            layerMaskData[layer.id] = mCtx.getImageData(0, 0, layer.maskCanvas.width, layer.maskCanvas.height);
+          } catch (e) {
+            console.error(`Error reading mask data for ${layer.name}:`, e);
           }
         }
       }
@@ -71,7 +82,8 @@ export function useCanvasHistory({
       activeLayerId: currentActiveId,
       canvasWidth: w,
       canvasHeight: h,
-      layerPixelData
+      layerPixelData,
+      layerMaskData
     };
 
     // Discard redo history beyond current index
@@ -97,12 +109,19 @@ export function useCanvasHistory({
     const targetH = h || canvasHeight;
 
     const layerPixelData = {};
+    const layerMaskData = {};
     targetLayers.forEach((layer) => {
       const canvas = layerCanvasesRef.current[layer.id];
       if (canvas) {
         const ctx = canvas.getContext('2d', { willReadFrequently: true });
         if (ctx) {
           layerPixelData[layer.id] = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        }
+      }
+      if (layer.maskCanvas) {
+        const mCtx = layer.maskCanvas.getContext('2d', { willReadFrequently: true });
+        if (mCtx) {
+          layerMaskData[layer.id] = mCtx.getImageData(0, 0, layer.maskCanvas.width, layer.maskCanvas.height);
         }
       }
     });
@@ -119,7 +138,8 @@ export function useCanvasHistory({
       activeLayerId: targetActiveId,
       canvasWidth: targetW,
       canvasHeight: targetH,
-      layerPixelData
+      layerPixelData,
+      layerMaskData
     };
 
     historyStackRef.current = [snapshot];
@@ -151,6 +171,24 @@ export function useCanvasHistory({
           }
         }
       });
+      if (snapshot.layerMaskData) {
+        snapshot.layers.forEach((layer) => {
+          const maskImageData = snapshot.layerMaskData[layer.id];
+          if (maskImageData && layer.maskCanvas) {
+            if (
+              layer.maskCanvas.width !== maskImageData.width ||
+              layer.maskCanvas.height !== maskImageData.height
+            ) {
+              layer.maskCanvas.width = maskImageData.width;
+              layer.maskCanvas.height = maskImageData.height;
+            }
+            const mCtx = layer.maskCanvas.getContext('2d');
+            if (mCtx) {
+              mCtx.putImageData(maskImageData, 0, 0);
+            }
+          }
+        });
+      }
       const cb = afterRestoreCb || onAfterRestore;
       if (cb) {
         cb(snapshot);

@@ -57,6 +57,9 @@ export function createNewLayer(name = 'New Layer', customId = null, options = {}
     height: options.height ?? null,
     rotation: options.rotation ?? 0,
     canvas: options.canvas ?? null,
+    maskCanvas: options.maskCanvas ?? null,
+    maskEnabled: options.maskEnabled ?? true,
+    editingMask: options.editingMask ?? false,
     visible: true,
     opacity: 100,
     blendMode: 'normal',
@@ -346,16 +349,76 @@ export function anchorCanvas(sourceCanvas, oldW, oldH, newW, newH, anchor = 'C',
 }
 
 /**
- * Draws a single layer onto a 2D context using its independent position, size, rotation, opacity, and blend mode
+ * Creates a solid-filled grayscale mask canvas (defaults to full white #ffffff)
+ */
+export function createMaskCanvas(width, height, fillColor = '#ffffff') {
+  const mask = document.createElement('canvas');
+  mask.width = Math.max(1, width);
+  mask.height = Math.max(1, height);
+  const ctx = mask.getContext('2d', { willReadFrequently: true });
+  if (ctx) {
+    ctx.fillStyle = fillColor;
+    ctx.fillRect(0, 0, mask.width, mask.height);
+  }
+  return mask;
+}
+
+/**
+ * Applies an 8-bit grayscale mask buffer to a source canvas via luminance-to-alpha conversion
+ * without mutating the original sourceCanvas pixels.
+ */
+export function applyMaskLuminanceToCanvas(sourceCanvas, maskCanvas) {
+  if (!sourceCanvas || !maskCanvas) return sourceCanvas;
+
+  const w = sourceCanvas.width;
+  const h = sourceCanvas.height;
+  const result = document.createElement('canvas');
+  result.width = w;
+  result.height = h;
+  const rCtx = result.getContext('2d', { willReadFrequently: true });
+  rCtx.drawImage(sourceCanvas, 0, 0);
+
+  let mCanvas = maskCanvas;
+  if (maskCanvas.width !== w || maskCanvas.height !== h) {
+    mCanvas = document.createElement('canvas');
+    mCanvas.width = w;
+    mCanvas.height = h;
+    const mCtx = mCanvas.getContext('2d', { willReadFrequently: true });
+    mCtx.drawImage(maskCanvas, 0, 0, w, h);
+  }
+
+  const mCtx = mCanvas.getContext('2d', { willReadFrequently: true });
+  const srcImg = rCtx.getImageData(0, 0, w, h);
+  const maskImg = mCtx.getImageData(0, 0, w, h);
+  const sData = srcImg.data;
+  const mData = maskImg.data;
+
+  for (let i = 0; i < sData.length; i += 4) {
+    const lum = (0.299 * mData[i] + 0.587 * mData[i + 1] + 0.114 * mData[i + 2]) / 255;
+    const alphaFactor = lum * (mData[i + 3] / 255);
+    sData[i + 3] = Math.round(sData[i + 3] * alphaFactor);
+  }
+
+  rCtx.putImageData(srcImg, 0, 0);
+  return result;
+}
+
+/**
+ * Draws a single layer onto a 2D context using its independent position, size, rotation, opacity, blend mode, and optional Layer Mask
  */
 export function drawLayerToContext(ctx, layer, sourceCanvas, fallbackWidth, fallbackHeight) {
-  const source = sourceCanvas || layer.canvas;
-  if (!source) return;
+  const rawSource = sourceCanvas || layer.canvas;
+  if (!rawSource) return;
+
+  const source =
+    layer.maskCanvas && layer.maskEnabled !== false
+      ? applyMaskLuminanceToCanvas(rawSource, layer.maskCanvas)
+      : rawSource;
 
   const lx = layer.x ?? 0;
   const ly = layer.y ?? 0;
-  const lw = layer.width ?? source.width ?? fallbackWidth;
-  const lh = layer.height ?? source.height ?? fallbackHeight;
+  const lw = layer.width ?? rawSource.width ?? fallbackWidth;
+  const lh = layer.height ?? rawSource.height ?? fallbackHeight;
 
   ctx.save();
   ctx.globalAlpha = (layer.opacity ?? 100) / 100;

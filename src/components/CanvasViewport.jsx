@@ -522,8 +522,12 @@ export default function CanvasViewport({
     }
   };
 
-  // Helper to retrieve active layer canvas
+  // Helper to retrieve active layer canvas (routes to maskCanvas when editing a Layer Mask)
   const getActiveCanvas = useCallback(() => {
+    const activeLayer = layers.find((l) => l.id === activeLayerId);
+    if (activeLayer?.editingMask && activeLayer?.maskCanvas) {
+      return activeLayer.maskCanvas;
+    }
     const canvas = layerCanvasesRef.current[activeLayerId];
     if (canvas) return canvas;
     const fallbackId = layers[layers.length - 1]?.id;
@@ -1477,11 +1481,16 @@ export default function CanvasViewport({
       ctx.lineWidth = brushSize * brushScale;
       ctx.globalAlpha = (brushOpacity / 100) * (brushFlow / 100);
 
+      const isEditingMask = Boolean(currentLayerObj?.editingMask && currentLayerObj?.maskCanvas);
       const isBackground = currentLayerObj?.isBackground;
-      const isTransparentLocked = currentLayerObj?.locks?.transparent;
+      const isTransparentLocked = !isEditingMask && currentLayerObj?.locks?.transparent;
 
       if (activeTool === 'eraser') {
-        if (isBackground) {
+        if (isEditingMask) {
+          ctx.strokeStyle = backgroundColor;
+          ctx.fillStyle = backgroundColor;
+          ctx.globalCompositeOperation = 'source-over';
+        } else if (isBackground) {
           ctx.strokeStyle = '#ffffff';
           ctx.fillStyle = '#ffffff';
           ctx.globalCompositeOperation = 'source-over';

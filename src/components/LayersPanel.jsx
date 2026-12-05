@@ -20,11 +20,17 @@ export default function LayersPanel({
   onToggleLockTransparency,
   onLayerViaCopy,
   onLayerViaCut,
-  onOpenAdjustments
+  onOpenAdjustments,
+  onAddLayerMask,
+  onSelectLayerMaskMode,
+  onToggleMaskEnabled,
+  onDeleteLayerMask,
+  onApplyLayerMask
 }) {
   const [editingLayerId, setEditingLayerId] = useState(null);
   const [editNameText, setEditNameText] = useState('');
   const [contextMenu, setContextMenu] = useState(null);
+  const [maskContextMenu, setMaskContextMenu] = useState(null);
   const [locks, setLocks] = useState({
     transparent: false,
     pixels: false,
@@ -48,9 +54,12 @@ export default function LayersPanel({
     }
   }, [editingLayerId]);
 
-  // Close context menu on outside click
+  // Close context menus on outside click
   useEffect(() => {
-    const handleCloseMenu = () => setContextMenu(null);
+    const handleCloseMenu = () => {
+      setContextMenu(null);
+      setMaskContextMenu(null);
+    };
     window.addEventListener('click', handleCloseMenu);
     return () => window.removeEventListener('click', handleCloseMenu);
   }, []);
@@ -70,11 +79,23 @@ export default function LayersPanel({
   const handleContextMenu = (e, layer, actualIndex) => {
     e.preventDefault();
     e.stopPropagation();
+    setMaskContextMenu(null);
     setContextMenu({
       x: Math.min(window.innerWidth - 180, e.clientX),
       y: Math.min(window.innerHeight - 150, e.clientY),
       layer,
       actualIndex
+    });
+  };
+
+  const handleMaskContextMenu = (e, layer) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setContextMenu(null);
+    setMaskContextMenu({
+      x: Math.min(window.innerWidth - 180, e.clientX),
+      y: Math.min(window.innerHeight - 130, e.clientY),
+      layer
     });
   };
 
@@ -215,7 +236,22 @@ export default function LayersPanel({
                 </button>
 
                 {/* Checkerboard Thumbnail Preview */}
-                <div className="w-6 h-5 rounded-[1px] border border-[#181818] bg-white overflow-hidden shrink-0 relative shadow-inner">
+                <div
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (onSelectLayerMaskMode) {
+                      onSelectLayerMaskMode(layer.id, false);
+                    } else {
+                      onSelectLayer(layer.id);
+                    }
+                  }}
+                  title="Select Layer Content"
+                  className={`w-6 h-5 rounded-[1px] border bg-white overflow-hidden shrink-0 relative shadow-inner cursor-pointer ${
+                    isActive && !layer.editingMask
+                      ? 'border-white ring-1 ring-white'
+                      : 'border-[#181818]'
+                  }`}
+                >
                   <div
                     className="absolute inset-0"
                     style={{
@@ -239,6 +275,55 @@ export default function LayersPanel({
                     </div>
                   )}
                 </div>
+
+                {/* Chain Link & Layer Mask Thumbnail */}
+                {layer.maskCanvas && (
+                  <>
+                    <span
+                      className="text-[10px] leading-none shrink-0 opacity-80"
+                      title="Mask linked to layer"
+                    >
+                      🔗
+                    </span>
+                    <div
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (e.shiftKey) {
+                          onToggleMaskEnabled && onToggleMaskEnabled(layer.id);
+                        } else if (onSelectLayerMaskMode) {
+                          onSelectLayerMaskMode(layer.id, true);
+                        }
+                      }}
+                      onContextMenu={(e) => handleMaskContextMenu(e, layer)}
+                      title="Click to edit mask | Shift+Click to disable/enable | Right-click for options"
+                      className={`w-6 h-5 rounded-[1px] border bg-black overflow-hidden shrink-0 relative shadow-inner cursor-pointer ${
+                        isActive && layer.editingMask
+                          ? 'border-white ring-1 ring-white'
+                          : 'border-[#181818]'
+                      }`}
+                    >
+                      <canvas
+                        width={24}
+                        height={20}
+                        ref={(el) => {
+                          if (el && layer.maskCanvas) {
+                            const ctx = el.getContext('2d');
+                            if (ctx) {
+                              ctx.clearRect(0, 0, 24, 20);
+                              ctx.drawImage(layer.maskCanvas, 0, 0, 24, 20);
+                            }
+                          }
+                        }}
+                        className="w-full h-full block pointer-events-none"
+                      />
+                      {layer.maskEnabled === false && (
+                        <div className="absolute inset-0 flex items-center justify-center bg-black/35 text-rose-500 font-bold text-base leading-none pointer-events-none">
+                          ×
+                        </div>
+                      )}
+                    </div>
+                  </>
+                )}
 
                 {/* Layer Name (Double click to rename) */}
                 {editingLayerId === layer.id ? (
@@ -318,6 +403,7 @@ export default function LayersPanel({
         {/* Add Layer Mask */}
         <button
           type="button"
+          onClick={() => onAddLayerMask && onAddLayerMask()}
           className="w-5 h-5 flex items-center justify-center text-xs hover:text-white transition"
           title="Add layer mask"
         >
@@ -489,6 +575,50 @@ export default function LayersPanel({
             }`}
           >
             Delete Layer
+          </button>
+        </div>
+      )}
+
+      {/* Layer Mask Context Menu */}
+      {maskContextMenu && (
+        <div
+          style={{ top: `${maskContextMenu.y}px`, left: `${maskContextMenu.x}px` }}
+          className="fixed bg-[#222222] border border-[#3a3a3a] py-1 shadow-2xl z-50 text-[11px] text-zinc-200 rounded-[2px] min-w-[180px]"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            onClick={() => {
+              onToggleMaskEnabled && onToggleMaskEnabled(maskContextMenu.layer.id);
+              setMaskContextMenu(null);
+            }}
+            className="w-full px-3 py-1 text-left hover:bg-[#1473e6] hover:text-white"
+          >
+            {maskContextMenu.layer.maskEnabled === false ? 'Enable Layer Mask' : 'Disable Layer Mask'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              onApplyLayerMask && onApplyLayerMask(maskContextMenu.layer.id);
+              setMaskContextMenu(null);
+            }}
+            className="w-full px-3 py-1 text-left hover:bg-[#1473e6] hover:text-white"
+          >
+            Apply Layer Mask
+          </button>
+
+          <div className="h-[1px] bg-[#333333] my-1" />
+
+          <button
+            type="button"
+            onClick={() => {
+              onDeleteLayerMask && onDeleteLayerMask(maskContextMenu.layer.id);
+              setMaskContextMenu(null);
+            }}
+            className="w-full px-3 py-1 text-left text-rose-400 hover:bg-rose-900/60"
+          >
+            Delete Layer Mask
           </button>
         </div>
       )}
