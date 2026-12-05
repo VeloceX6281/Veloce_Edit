@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
+import { computeSnapAlignment } from '../utils/transformUtils';
 
 const HANDLES = [
   { id: 'nw', cursor: 'nwse-resize', position: 'top-0 left-0 -translate-x-1/2 -translate-y-1/2' },
@@ -18,7 +19,11 @@ export default function CropOverlay({
   setCropBox,
   onCommitCrop,
   onCancel,
-  zoom
+  zoom,
+  snapEnabled = true,
+  guides = [],
+  targetBoundsList = [],
+  onSmartGuidesChange
 }) {
   const [dragState, setDragState] = useState(null);
   const [aspectRatio, setAspectRatio] = useState('free'); // 'free', '1:1', '16:9', '4:3', '9:16'
@@ -108,16 +113,72 @@ export default function CropOverlay({
       }
     }
 
+    const bypassSnap = e.ctrlKey || e.metaKey || e.altKey;
+    if (snapEnabled && !bypassSnap) {
+      const threshold = 6 / Math.max(0.1, scaleFactor);
+      const snap = computeSnapAlignment(
+        { x: newX, y: newY, width: newW, height: newH },
+        targetBoundsList,
+        guides,
+        canvasWidth,
+        canvasHeight,
+        threshold,
+        dragState.type
+      );
+
+      if (dragState.type === 'move') {
+        newX = Math.max(0, Math.min(canvasWidth - newW, snap.snappedX));
+        newY = Math.max(0, Math.min(canvasHeight - newH, snap.snappedY));
+      } else {
+        if (snap.dx !== 0) {
+          if (dragState.type.includes('e')) {
+            newW = Math.max(20, Math.min(canvasWidth - newX, newW + snap.dx));
+          } else if (dragState.type.includes('w')) {
+            const rightEdge = newX + newW;
+            const nextX = Math.max(0, newX + snap.dx);
+            newW = Math.max(20, rightEdge - nextX);
+            newX = rightEdge - newW;
+          }
+        }
+        if (snap.dy !== 0) {
+          if (dragState.type.includes('s')) {
+            newH = Math.max(20, Math.min(canvasHeight - newY, newH + snap.dy));
+          } else if (dragState.type.includes('n')) {
+            const bottomEdge = newY + newH;
+            const nextY = Math.max(0, newY + snap.dy);
+            newH = Math.max(20, bottomEdge - nextY);
+            newY = bottomEdge - newH;
+          }
+        }
+      }
+
+      onSmartGuidesChange?.(snap.activeSmartGuides);
+    } else {
+      onSmartGuidesChange?.([]);
+    }
+
     setCropBox({
       x: Math.round(newX),
       y: Math.round(newY),
       width: Math.round(newW),
       height: Math.round(newH)
     });
-  }, [dragState, zoom, aspectRatio, canvasWidth, canvasHeight, setCropBox]);
+  }, [
+    dragState,
+    zoom,
+    aspectRatio,
+    canvasWidth,
+    canvasHeight,
+    setCropBox,
+    snapEnabled,
+    targetBoundsList,
+    guides,
+    onSmartGuidesChange
+  ]);
 
   const handlePointerUp = () => {
     setDragState(null);
+    onSmartGuidesChange?.([]);
   };
 
   // Keyboard shortcut listeners (Enter to crop, Esc to cancel)

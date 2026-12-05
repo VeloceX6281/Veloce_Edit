@@ -87,3 +87,104 @@ export function cropCanvas(sourceCanvas, cropBox) {
 
   return cropped;
 }
+
+/**
+ * Collects X and Y alignment target coordinates from artboard, guides, and sibling layer bounds
+ */
+function collectSnapTargets(targetBoundsList = [], guides = [], canvasWidth = 800, canvasHeight = 500) {
+  const xTargets = [0, canvasWidth / 2, canvasWidth];
+  const yTargets = [0, canvasHeight / 2, canvasHeight];
+
+  if (Array.isArray(guides)) {
+    guides.forEach((g) => {
+      const axis = g.orientation || g.type;
+      const pos = g.pos ?? g.position;
+      if (typeof pos !== 'number') return;
+      if (axis === 'vertical') xTargets.push(pos);
+      else if (axis === 'horizontal') yTargets.push(pos);
+    });
+  }
+
+  if (Array.isArray(targetBoundsList)) {
+    targetBoundsList.forEach((tb) => {
+      if (!tb) return;
+      xTargets.push(tb.x, tb.x + tb.width / 2, tb.x + tb.width);
+      yTargets.push(tb.y, tb.y + tb.height / 2, tb.y + tb.height);
+    });
+  }
+
+  return { xTargets, yTargets };
+}
+
+function findClosestTarget(anchors, targets, threshold) {
+  let bestDelta = 0;
+  let minAbs = threshold + 0.0001;
+  let matchedTarget = null;
+
+  for (const anchor of anchors) {
+    for (const target of targets) {
+      const delta = target - anchor;
+      const absDelta = Math.abs(delta);
+      if (absDelta < minAbs) {
+        minAbs = absDelta;
+        bestDelta = delta;
+        matchedTarget = target;
+      }
+    }
+  }
+
+  return { bestDelta, matchedTarget };
+}
+
+/**
+ * Computes magnetic edge/center snapping for a moving or resizing box against
+ * artboard edges/center, active user guides, and other visible layers' bounds.
+ */
+export function computeSnapAlignment(
+  bounds,
+  targetBoundsList = [],
+  guides = [],
+  canvasWidth = 800,
+  canvasHeight = 500,
+  threshold = 6,
+  dragType = 'move'
+) {
+  const { xTargets, yTargets } = collectSnapTargets(targetBoundsList, guides, canvasWidth, canvasHeight);
+
+  let xAnchors;
+  let yAnchors;
+
+  if (dragType === 'move') {
+    xAnchors = [bounds.x, bounds.x + bounds.width / 2, bounds.x + bounds.width];
+    yAnchors = [bounds.y, bounds.y + bounds.height / 2, bounds.y + bounds.height];
+  } else {
+    xAnchors = [];
+    yAnchors = [];
+    if (dragType.includes('w')) xAnchors.push(bounds.x);
+    if (dragType.includes('e')) xAnchors.push(bounds.x + bounds.width);
+    if (dragType.includes('n')) yAnchors.push(bounds.y);
+    if (dragType.includes('s')) yAnchors.push(bounds.y + bounds.height);
+  }
+
+  const xMatch = xAnchors.length > 0 ? findClosestTarget(xAnchors, xTargets, threshold) : { bestDelta: 0, matchedTarget: null };
+  const yMatch = yAnchors.length > 0 ? findClosestTarget(yAnchors, yTargets, threshold) : { bestDelta: 0, matchedTarget: null };
+
+  const snappedX = Math.round(bounds.x + xMatch.bestDelta);
+  const snappedY = Math.round(bounds.y + yMatch.bestDelta);
+
+  const activeSmartGuides = [];
+  if (xMatch.matchedTarget !== null) {
+    activeSmartGuides.push({ orientation: 'vertical', pos: Math.round(xMatch.matchedTarget) });
+  }
+  if (yMatch.matchedTarget !== null) {
+    activeSmartGuides.push({ orientation: 'horizontal', pos: Math.round(yMatch.matchedTarget) });
+  }
+
+  return {
+    snappedX,
+    snappedY,
+    dx: xMatch.matchedTarget !== null ? xMatch.bestDelta : 0,
+    dy: yMatch.matchedTarget !== null ? yMatch.bestDelta : 0,
+    activeSmartGuides
+  };
+}

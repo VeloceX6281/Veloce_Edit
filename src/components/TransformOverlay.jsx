@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { computeSnapAlignment } from '../utils/transformUtils';
 
 const HANDLES = [
   { id: 'nw', cursor: 'nwse-resize', position: 'top-0 left-0 -translate-x-1/2 -translate-y-1/2' },
@@ -18,11 +19,16 @@ export default function TransformOverlay({
   onCommit,
   onCancel,
   zoom,
-  hidePreviewCanvas = false
+  hidePreviewCanvas = false,
+  snapEnabled = true,
+  guides = [],
+  targetBoundsList = [],
+  canvasWidth = 800,
+  canvasHeight = 500,
+  onSmartGuidesChange
 }) {
   const [dragState, setDragState] = useState(null);
-  const [initialBox, setInitialBox] = useState(null);
-  const [lockAspect, setLockAspect] = useState(false);
+  const [lockRatio, setLockRatio] = useState(false);
   const contentCanvasRef = useRef(null);
 
   // Render content onto the local transform preview canvas (only when not composited by CanvasViewport)
@@ -46,7 +52,8 @@ export default function TransformOverlay({
       type, // 'move' | handle id
       startX: e.clientX,
       startY: e.clientY,
-      origBox: { ...box }
+      origBox: { ...box },
+      aspectRatio: box.width / Math.max(1, box.height)
     });
 
     if (e.currentTarget.setPointerCapture) {
@@ -68,56 +75,151 @@ export default function TransformOverlay({
     let newW = orig.width;
     let newH = orig.height;
 
-    const isShift = e.shiftKey || lockAspect;
-    const aspectRatio = orig.width / orig.height;
+    const isProportional = e.shiftKey || lockRatio;
+    const aspectRatio = dragState.aspectRatio || orig.width / Math.max(1, orig.height);
+
+    const applyProportional = (type, widthVal, heightVal, preferHeight = false) => {
+      let w = widthVal;
+      let h = heightVal;
+      let x = orig.x;
+      let y = orig.y;
+
+      if (type === 'se') {
+        if (preferHeight) w = Math.max(10, Math.round(h * aspectRatio));
+        else h = Math.max(10, Math.round(w / aspectRatio));
+      } else if (type === 'sw') {
+        if (preferHeight) w = Math.max(10, Math.round(h * aspectRatio));
+        else h = Math.max(10, Math.round(w / aspectRatio));
+        x = orig.x + (orig.width - w);
+      } else if (type === 'nw') {
+        if (preferHeight) w = Math.max(10, Math.round(h * aspectRatio));
+        else h = Math.max(10, Math.round(w / aspectRatio));
+        x = orig.x + (orig.width - w);
+        y = orig.y + (orig.height - h);
+      } else if (type === 'ne') {
+        if (preferHeight) w = Math.max(10, Math.round(h * aspectRatio));
+        else h = Math.max(10, Math.round(w / aspectRatio));
+        y = orig.y + (orig.height - h);
+      } else if (type === 'n') {
+        w = Math.max(10, Math.round(h * aspectRatio));
+        x = orig.x + (orig.width - w) / 2;
+        y = orig.y + (orig.height - h);
+      } else if (type === 's') {
+        w = Math.max(10, Math.round(h * aspectRatio));
+        x = orig.x + (orig.width - w) / 2;
+      } else if (type === 'w') {
+        h = Math.max(10, Math.round(w / aspectRatio));
+        x = orig.x + (orig.width - w);
+        y = orig.y + (orig.height - h) / 2;
+      } else if (type === 'e') {
+        h = Math.max(10, Math.round(w / aspectRatio));
+        y = orig.y + (orig.height - h) / 2;
+      }
+
+      return { x, y, width: w, height: h };
+    };
 
     if (dragState.type === 'move') {
       newX = Math.round(orig.x + dx);
       newY = Math.round(orig.y + dy);
     } else {
-      // Handle resizing
       switch (dragState.type) {
         case 'se':
           newW = Math.max(10, orig.width + dx);
-          newH = isShift ? newW / aspectRatio : Math.max(10, orig.height + dy);
+          newH = Math.max(10, orig.height + dy);
           break;
         case 's':
           newH = Math.max(10, orig.height + dy);
-          if (isShift) newW = newH * aspectRatio;
           break;
         case 'sw':
           newW = Math.max(10, orig.width - dx);
           newX = orig.x + (orig.width - newW);
-          newH = isShift ? newW / aspectRatio : Math.max(10, orig.height + dy);
+          newH = Math.max(10, orig.height + dy);
           break;
         case 'w':
           newW = Math.max(10, orig.width - dx);
           newX = orig.x + (orig.width - newW);
-          if (isShift) newH = newW / aspectRatio;
           break;
         case 'nw':
           newW = Math.max(10, orig.width - dx);
-          newH = isShift ? newW / aspectRatio : Math.max(10, orig.height - dy);
+          newH = Math.max(10, orig.height - dy);
           newX = orig.x + (orig.width - newW);
           newY = orig.y + (orig.height - newH);
           break;
         case 'n':
           newH = Math.max(10, orig.height - dy);
           newY = orig.y + (orig.height - newH);
-          if (isShift) newW = newH * aspectRatio;
           break;
         case 'ne':
           newW = Math.max(10, orig.width + dx);
-          newH = isShift ? newW / aspectRatio : Math.max(10, orig.height - dy);
+          newH = Math.max(10, orig.height - dy);
           newY = orig.y + (orig.height - newH);
           break;
         case 'e':
           newW = Math.max(10, orig.width + dx);
-          if (isShift) newH = newW / aspectRatio;
           break;
         default:
           break;
       }
+
+      if (isProportional) {
+        const preferH = dragState.type === 'n' || dragState.type === 's';
+        const constrained = applyProportional(dragState.type, newW, newH, preferH);
+        newX = constrained.x;
+        newY = constrained.y;
+        newW = constrained.width;
+        newH = constrained.height;
+      }
+    }
+
+    const bypassSnap = e.ctrlKey || e.metaKey || e.altKey;
+    if (snapEnabled && !bypassSnap) {
+      const threshold = 6 / Math.max(0.1, scaleFactor);
+      const snap = computeSnapAlignment(
+        { x: newX, y: newY, width: newW, height: newH },
+        targetBoundsList,
+        guides,
+        canvasWidth,
+        canvasHeight,
+        threshold,
+        dragState.type
+      );
+
+      if (dragState.type === 'move') {
+        newX = snap.snappedX;
+        newY = snap.snappedY;
+      } else {
+        if (snap.dx !== 0) {
+          if (dragState.type.includes('e')) {
+            newW = Math.max(10, newW + snap.dx);
+          } else if (dragState.type.includes('w')) {
+            const rightEdge = newX + newW;
+            newX += snap.dx;
+            newW = Math.max(10, rightEdge - newX);
+          }
+        }
+        if (snap.dy !== 0) {
+          if (dragState.type.includes('s')) {
+            newH = Math.max(10, newH + snap.dy);
+          } else if (dragState.type.includes('n')) {
+            const bottomEdge = newY + newH;
+            newY += snap.dy;
+            newH = Math.max(10, bottomEdge - newY);
+          }
+        }
+        if (isProportional && (snap.dx !== 0 || snap.dy !== 0)) {
+          const preferH = snap.dx === 0 || dragState.type === 'n' || dragState.type === 's';
+          const constrained = applyProportional(dragState.type, newW, newH, preferH);
+          newX = constrained.x;
+          newY = constrained.y;
+          newW = constrained.width;
+          newH = constrained.height;
+        }
+      }
+
+      onSmartGuidesChange?.(snap.activeSmartGuides);
+    } else {
+      onSmartGuidesChange?.([]);
     }
 
     setBox({
@@ -126,10 +228,22 @@ export default function TransformOverlay({
       width: Math.round(newW),
       height: Math.round(newH)
     });
-  }, [dragState, zoom, lockAspect, setBox]);
+  }, [
+    dragState,
+    zoom,
+    lockRatio,
+    setBox,
+    snapEnabled,
+    targetBoundsList,
+    guides,
+    canvasWidth,
+    canvasHeight,
+    onSmartGuidesChange
+  ]);
 
   const handlePointerUp = () => {
     setDragState(null);
+    onSmartGuidesChange?.([]);
   };
 
   // Keyboard shortcut listeners (Enter to commit, Esc to cancel)
@@ -188,19 +302,27 @@ export default function TransformOverlay({
 
         {/* Floating Action Bar */}
         <div
-          className="absolute -bottom-9 left-1/2 -translate-x-1/2 flex items-center gap-2 bg-[#202020]/95 backdrop-blur border border-[#383838] rounded-[2px] px-2.5 py-0.5 text-[11px] text-zinc-200 shadow-2xl whitespace-nowrap z-50 font-sans"
+          className="absolute -bottom-9 left-1/2 -translate-x-1/2 flex items-center gap-2 bg-[#202020]/95 backdrop-blur border border-[#383838] rounded-[2px] px-2.5 py-0.5 text-[11px] text-zinc-200 shadow-2xl whitespace-nowrap z-50 font-sans pointer-events-auto cursor-default"
+          onMouseDown={(e) => e.stopPropagation()}
+          onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
         >
           <span className="font-mono text-[10px] text-zinc-400">
             {box.width} × {box.height} px
           </span>
 
-          <label className="flex items-center gap-1 cursor-pointer text-[10px] text-zinc-300">
+          <label
+            htmlFor="transform-lock-ratio"
+            onMouseDown={(e) => e.stopPropagation()}
+            onPointerDown={(e) => e.stopPropagation()}
+            className="flex items-center gap-1 cursor-pointer text-[10px] text-zinc-300 select-none"
+          >
             <input
+              id="transform-lock-ratio"
               type="checkbox"
-              checked={lockAspect}
-              onChange={(e) => setLockAspect(e.target.checked)}
-              className="rounded-[1px] accent-[#1473e6] w-3 h-3"
+              checked={lockRatio}
+              onChange={(e) => setLockRatio(e.target.checked)}
+              className="rounded-[1px] accent-[#1473e6] w-3 h-3 cursor-pointer"
             />
             <span>Lock Ratio</span>
           </label>

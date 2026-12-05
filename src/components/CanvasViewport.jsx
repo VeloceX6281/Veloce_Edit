@@ -5,7 +5,7 @@ import CropOverlay from './CropOverlay';
 import PixelRulers from './PixelRulers';
 import MarchingAntsOverlay from './MarchingAntsOverlay';
 import EyedropperLoupe from './EyedropperLoupe';
-import { getLayerContentBounds } from '../utils/transformUtils';
+import { getLayerContentBounds, computeSnapAlignment } from '../utils/transformUtils';
 import { computeMagicWandSelection } from '../utils/selectionUtils';
 import {
   getClippingBaseIndex,
@@ -143,8 +143,30 @@ export default function CanvasViewport({
   // Free Transform State
   const [transformState, setTransformState] = useState(null);
 
+  // Smart Guides (magenta alignment lines during transform / crop / move)
+  const [smartGuides, setSmartGuides] = useState([]);
+
   // Crop State
   const [cropBox, setCropBox] = useState(null);
+
+  // Collect bounding boxes of sibling visible layers for magnetic snapping
+  const getTargetLayerBounds = useCallback((excludeLayerId = null) => {
+    const result = [];
+    layers.forEach((l) => {
+      if (!l.visible || l.id === excludeLayerId || l.isBackground) return;
+      if (l.width != null && l.height != null) {
+        result.push({ x: l.x ?? 0, y: l.y ?? 0, width: l.width, height: l.height });
+      } else if (l.type === 'text' && l.textData) {
+        result.push({
+          x: l.textData.x,
+          y: l.textData.y,
+          width: l.textData.width || 220,
+          height: (l.textData.fontSize || 28) * 1.5
+        });
+      }
+    });
+    return result;
+  }, [layers]);
 
   // Ensure every layer has an offscreen buffer in layerCanvasesRef (full-res for image layers, artboard-sized for pixel layers)
   useEffect(() => {
@@ -1531,10 +1553,38 @@ export default function CanvasViewport({
       if (dx !== 0 || dy !== 0) {
         drag.moved = true;
       }
+
+      let nextX = drag.origX + dx;
+      let nextY = drag.origY + dy;
+
+      const draggedLayer = layers.find((l) => l.id === drag.layerId);
+      const lCanvas = draggedLayer ? (layerCanvasesRef.current[draggedLayer.id] || draggedLayer.canvas) : null;
+      const lw = draggedLayer?.width ?? lCanvas?.width ?? canvasWidth;
+      const lh = draggedLayer?.height ?? lCanvas?.height ?? canvasHeight;
+      const bypassSnap = e.ctrlKey || e.metaKey || e.altKey;
+
+      if (snapEnabled && !bypassSnap && draggedLayer) {
+        const threshold = 6 / Math.max(0.1, zoom / 100);
+        const snap = computeSnapAlignment(
+          { x: nextX, y: nextY, width: lw, height: lh },
+          getTargetLayerBounds(drag.layerId),
+          guides,
+          canvasWidth,
+          canvasHeight,
+          threshold,
+          'move'
+        );
+        nextX = snap.snappedX;
+        nextY = snap.snappedY;
+        setSmartGuides(snap.activeSmartGuides);
+      } else {
+        setSmartGuides([]);
+      }
+
       setLayers((prev) =>
         prev.map((l) =>
           l.id === drag.layerId
-            ? { ...l, x: drag.origX + dx, y: drag.origY + dy }
+            ? { ...l, x: nextX, y: nextY }
             : l
         )
       );
@@ -1786,6 +1836,7 @@ export default function CanvasViewport({
     if (moveDragRef.current) {
       const wasMoved = moveDragRef.current.moved;
       moveDragRef.current = null;
+      setSmartGuides([]);
       if (wasMoved) {
         pushSnapshot({}, 'Move Layer', 'move');
       }
@@ -2301,6 +2352,12 @@ export default function CanvasViewport({
               onCancel={cancelTransform}
               zoom={zoom}
               hidePreviewCanvas={true}
+              snapEnabled={snapEnabled}
+              guides={guides}
+              targetBoundsList={getTargetLayerBounds(transformState.layerId || activeLayerId)}
+              canvasWidth={canvasWidth}
+              canvasHeight={canvasHeight}
+              onSmartGuidesChange={setSmartGuides}
             />
           )}
 
@@ -2314,7 +2371,28 @@ export default function CanvasViewport({
               onCommitCrop={() => onCommitCrop(cropBox)}
               onCancel={() => setActiveTool('select')}
               zoom={zoom}
+              snapEnabled={snapEnabled}
+              guides={guides}
+              targetBoundsList={getTargetLayerBounds()}
+              onSmartGuidesChange={setSmartGuides}
             />
+          )}
+
+          {/* Smart Guides (1px Magenta Alignment Lines) */}
+          {smartGuides.map((g, idx) =>
+            g.orientation === 'vertical' ? (
+              <div
+                key={`sg-v-${idx}-${g.pos}`}
+                style={{ left: `${g.pos}px` }}
+                className="absolute top-0 bottom-0 w-[1px] bg-[#ff00ff] pointer-events-none z-50"
+              />
+            ) : (
+              <div
+                key={`sg-h-${idx}-${g.pos}`}
+                style={{ top: `${g.pos}px` }}
+                className="absolute left-0 right-0 h-[1px] bg-[#ff00ff] pointer-events-none z-50"
+              />
+            )
           )}
 
           {/* Interaction Surface */}
